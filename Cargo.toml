@@ -7,7 +7,8 @@ edition = "2024"
 [dependencies]
 async-trait = "0.1.92"
 chrono = { version = "0.4.45", features = ["serde"] }
-serde = "1.0.229"
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
 tokio-cron-scheduler = "0.15.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
