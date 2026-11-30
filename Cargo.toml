@@ -1,5 +1,5 @@
 [package]
-name = "Argus"
+name = "argus"
 version = "0.1.0"
 authors = ["Suberlin Sinaga <suberlinsinaga@gmail.com>"]
 edition = "2024"

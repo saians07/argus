@@ -3,18 +3,6 @@
 version = 4
 
 [[package]]
-name = "Argus"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "chrono",
- "serde",
- "tokio-cron-scheduler",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -30,6 +18,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "argus"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "tokio-cron-scheduler",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
