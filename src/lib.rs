@@ -1,3 +1,6 @@
+#[doc(hidden)]
+pub use tracing;
+
 pub mod errors;
 
 #[cfg(feature = "log")]
