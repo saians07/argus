@@ -97,7 +97,7 @@ macro_rules! log_error_with_ids {
 
 #[cfg(test)]
 mod tests {
-    use crate::create_query;
+    use super::*;
 
     #[test]
     fn check_query() {
