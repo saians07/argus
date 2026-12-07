@@ -9,7 +9,9 @@ async-trait = "0.1.92"
 chrono = { version = "0.4.45", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
-tokio-cron-scheduler = "0.15.1"
+apalis = { version = "1.3.0", features = ["retry"] }
+apalis-cron = "1.3.0"
+cron = "0.17"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
