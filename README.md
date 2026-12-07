@@ -8,7 +8,7 @@ Named after [Argus Panoptes](https://en.wikipedia.org/wiki/Argus_Panoptes) — t
 
 ## Overview
 
-Argus provides a simple, async-first API built on top of `tokio-cron-scheduler`. Define a worker, give it a cron schedule, hand it to the `Supervisor`, and let it run.
+Argus provides a simple, async-first API built on top of [apalis-cron](https://github.com/apalis-dev/apalis). Define a worker, give it a cron schedule, hand it to the `Supervisor`, and let it run.
 
 **Key features:**
 
@@ -28,7 +28,6 @@ src/
 └── logs/               # start_tracing(), log_* macros
 ```
 
-> **Note:** The codebase is migrating from a Cargo workspace under `crates/` to a single-crate layout under `src/`. The public API remains the same.
 
 ---
 
@@ -38,45 +37,61 @@ Add Argus to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-argus = { path = "path/to/argus" }
-
-# Optional modules
-argus = { path = "path/to/argus", features = ["log", "scheduler"] }
+argus = { path = "path/to/argus", features = ["scheduler"] }
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
 ```
 
 ### Define a Worker
 
+Implement the `Worker` trait on any `Clone`-able struct. `get_schedule` returns a standard cron expression.
+
 ```rust
-use argus::schedulers::{Supervisor, Worker};
+use argus::schedulers::scheduler::{Supervisor, Worker};
+use std::error::Error;
+
+type DynError = Box<dyn Error + Send + Sync>;
 
 #[derive(Clone)]
-struct HeartbeatWorker;
+struct CleanupWorker {
+    target_dir: String,
+}
 
 #[async_trait::async_trait]
-impl Worker for HeartbeatWorker {
-    async fn execute(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        println!("thump");
+impl Worker for CleanupWorker {
+    async fn execute(&self) -> Result<(), DynError> {
+        println!("Cleaning up {}", self.target_dir);
         Ok(())
     }
 
-    async fn get_schedule(&self) -> Box<str> {
-        "0/5 * * * * *".into() // every 5 seconds
+    fn get_schedule(&self) -> Box<str> {
+        "0 0 * * * *".into() // every hour
     }
 }
 ```
 
-### Start the Supervisor
+### Register and Start
 
 ```rust
 #[tokio::main]
 async fn main() {
-    let supervisor = Supervisor::new().await;
-    supervisor.activate_worker(HeartbeatWorker).await.unwrap();
-    supervisor.start().await;
+    let mut supervisor = Supervisor::new();
 
-    // keep the runtime alive
-    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    supervisor.activate_worker(CleanupWorker {
+        target_dir: "/tmp/cache".into(),
+    });
+
+    supervisor.start().await; // blocks; runs workers indefinitely
 }
+```
+
+Multiple workers can be registered before calling `start`:
+
+```rust
+let mut supervisor = Supervisor::new();
+supervisor.activate_worker(CleanupWorker { target_dir: "/tmp/cache".into() });
+supervisor.activate_worker(ReportWorker { recipient: "ops@example.com".into() });
+supervisor.start().await;
 ```
 
 ---
@@ -85,14 +100,14 @@ async fn main() {
 
 ### `schedulers`
 
-The core scheduling module. `Supervisor` wraps a `tokio-cron-scheduler` instance and exposes `activate_worker` to register any type that implements `Worker`.
+The core scheduling module. `Supervisor` wraps an apalis `Monitor` and exposes `activate_worker` to register any type that implements `Worker`.
 
 | Item | Description |
 |---|---|
 | `Supervisor` | Owns the scheduler; activates and starts workers |
 | `Worker` | Trait your jobs implement — `execute()` + `get_schedule()` |
 
-### `errors` *(feature: `errors`)*
+### `errors`
 
 Custom error enum for the Argus ecosystem.
 
@@ -111,7 +126,7 @@ println!("{}", err.error_code()); // 501
 | `FORBIDDEN` | 403 | Insufficient privilege |
 | `BADREQUEST` | 400 | Invalid input |
 
-### `logs` *(feature: `logs`)*
+### `logs` *(feature: `log`)*
 
 Thin wrappers around `tracing` with a `chrono`-formatted local timestamp.
 
