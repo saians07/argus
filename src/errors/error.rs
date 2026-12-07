@@ -50,11 +50,11 @@ impl ArgusErr {
             ArgusErr::FORBIDDEN => 403,
             ArgusErr::UNAUTHENTICATED => 401,
             ArgusErr::BADREQUEST => 400,
-            ArgusErr::IOError(_) => 500,
             ArgusErr::Operation {
                 operation: _,
                 source: _,
             } => 501,
+            _ => 500,
         }
     }
 }
