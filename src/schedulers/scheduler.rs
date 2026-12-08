@@ -23,8 +23,9 @@ impl Supervisor {
         }
     }
 
-    pub fn activate_worker<T: Worker>(&mut self, worker: T) {
-        let schedule = Schedule::from_str(&worker.get_schedule()).expect("invalid cron expression");
+    pub fn activate_worker<T: Worker>(&mut self, worker: T) -> Result<(), ArgusErr> {
+        let schedule = Schedule::from_str(&worker.get_schedule())
+            .map_err(|e| ArgusErr::operation("Failed to get schedule", e))?;
         let monitor = std::mem::take(&mut self.monitor);
         self.monitor = monitor.register(move |_restarts| {
             let w = worker.clone();
@@ -35,9 +36,13 @@ impl Supervisor {
                     async move { w.execute().await }
                 })
         });
+        Ok(())
     }
 
-    pub async fn start(self) {
-        self.monitor.run().await.unwrap();
+    pub async fn start(self) -> Result<(), ArgusErr> {
+        self.monitor
+            .run()
+            .await
+            .map_err(|e| ArgusErr::operation("Failed to run the monitoring.", e))
     }
 }
