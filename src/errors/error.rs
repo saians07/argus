@@ -21,6 +21,9 @@ pub enum ArgusErr {
     #[error("The request is invalid or malformed.")]
     BADREQUEST, // 400
 
+    #[error("The requested resource was not found.")]
+    NOTFOUND,
+
     #[error("{0}")]
     #[serde(skip)]
     IOError(io::Error),
@@ -50,6 +53,7 @@ impl ArgusErr {
             ArgusErr::FORBIDDEN => 403,
             ArgusErr::UNAUTHENTICATED => 401,
             ArgusErr::BADREQUEST => 400,
+            ArgusErr::NOTFOUND => 404,
             ArgusErr::Operation {
                 operation: _,
                 source: _,
