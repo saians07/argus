@@ -12,14 +12,14 @@ pub enum ArgusErr {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
+    #[error("Authentication is required or the provided credentials are invalid.")]
+    UNAUTHENTICATED, // 401
+
     #[error("No sufficient privilege to access the resources.")]
-    UNAUTHENTICATED,
+    FORBIDDEN, // 403
 
-    #[error("This resource is not available for now.")]
-    FORBIDDEN,
-
-    #[error("Invalid request.")]
-    BADREQUEST,
+    #[error("The request is invalid or malformed.")]
+    BADREQUEST, // 400
 
     #[error("{0}")]
     #[serde(skip)]
