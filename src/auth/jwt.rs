@@ -47,6 +47,11 @@ impl JwtManager {
         if audience.trim().is_empty() {
             return Err(ArgusErr::operation_ori("JWT audience must not be empty"));
         }
+        // `#` memisahkan audience token verifikasi. Tanpa larangan ini, app ber-audience
+        // "app#email-verification" dan app "app" yang berbagi key + issuer saling menerima token.
+        if audience.contains('#') {
+            return Err(ArgusErr::operation_ori("JWT audience must not contain '#'"));
+        }
         if issuer.trim().is_empty() {
             return Err(ArgusErr::operation_ori("JWT issuer must not be empty"));
         }

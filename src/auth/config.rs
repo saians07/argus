@@ -4,7 +4,7 @@ pub struct AuthConfig {
     pub jwt: JwtConfig,
     /// Isi jika ingin mengaktifkan SSO Google. Kosongkan untuk menonaktifkan.
     pub oidc: Option<OidcConfig>,
-    /// Batas operasi hash/verify password Argon2 yang berjalan bersamaan (1..=256).
+    /// Batas operasi hash/verify password Argon2 yang berjalan bersamaan (1..=64).
     /// Argon2 default memakai ~19 MiB per operasi; sesuaikan dengan memori & jumlah core.
     pub max_concurrent_password_ops: usize,
     /// Wajibkan email terverifikasi untuk login dan refresh (403 setelah password benar bila belum).
@@ -29,6 +29,7 @@ pub struct JwtConfig {
     pub session_max_lifetime: Duration,
     /// Identifier aplikasi — ditanam di klaim `aud` JWT dan divalidasi saat verify.
     /// Contoh: "app-a", "garuda", "swan". Token dari app lain akan ditolak.
+    /// Tidak boleh memuat `#`: dicadangkan untuk audience internal token verifikasi email.
     pub audience: String,
     /// Identifier penerbit token, ditanam di klaim `iss` dan divalidasi saat verify.
     pub issuer: String,
@@ -49,11 +50,19 @@ pub struct OidcConfig {
     /// Jeda minimum antar refresh JWKS yang dipicu kegagalan verifikasi (rotasi key IdP).
     /// Mencegah penyerang memaksa fetch berulang dengan `kid` palsu. Default 60 detik.
     pub jwks_refresh_cooldown: Duration,
-    /// Bila `allowed_domains` terisi, wajibkan klaim `hd` (Google Workspace) ada dan termasuk
+    /// Klaim `hd` membuktikan akun dikelola Workspace domain itu, bukan akun Google pribadi.
+    ///
+    /// Penautan ke akun lokal lewat email selalu menuntut bukti ini (`hd` cocok, atau alamat
+    /// `@gmail.com`), juga saat `allowed_domains` kosong. Untuk issuer Google aturan itu berlaku
+    /// walau nilai ini `false`.
+    ///
+    /// Selain itu, bila `allowed_domains` terisi, wajibkan klaim `hd` (Google Workspace) ada dan termasuk
     /// `allowed_domains`. Tanpa ini akun Google PRIBADI ber-email `@domain-anda` (mis. mantan
     /// karyawan) lolos cek domain email. Default `true` untuk `google()`.
     pub require_hosted_domain: bool,
 }
+
+pub(super) const GOOGLE_ISSUER: &str = "https://accounts.google.com";
 
 impl OidcConfig {
     pub fn google(client_id: String, client_secret: String, redirect_uri: String) -> Self {
@@ -61,7 +70,7 @@ impl OidcConfig {
             client_id,
             client_secret,
             redirect_uri,
-            issuer_url: "https://accounts.google.com".into(),
+            issuer_url: GOOGLE_ISSUER.into(),
             allowed_domains: Vec::new(),
             auto_provision: false,
             jwks_refresh_cooldown: Duration::from_secs(60),

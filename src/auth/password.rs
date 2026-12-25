@@ -131,8 +131,10 @@ pub async fn verify_async(
     run_limited(limit, move || verify(&password, &hash)).await?
 }
 
-pub async fn verify_dummy_async(limit: &Arc<Semaphore>, password: String) {
-    let _ = run_limited(limit, move || verify_dummy(&password)).await;
+/// Error antrian (503) WAJIB diteruskan: kalau ditelan, saat pool penuh email tak dikenal dijawab
+/// 401 sementara email terdaftar dijawab 503.
+pub async fn verify_dummy_async(limit: &Arc<Semaphore>, password: String) -> Result<(), ArgusErr> {
+    run_limited(limit, move || verify_dummy(&password)).await
 }
 
 /// Antrian dibatasi oleh timeout: lewat batas ini request ditolak 503 alih-alih menumpuk.

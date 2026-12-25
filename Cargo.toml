@@ -31,5 +31,5 @@ scheduler = ["dep:apalis", "dep:apalis-cron", "dep:cron"]
 auth = ["dep:argon2", "dep:jsonwebtoken", "dep:openidconnect", "dep:rand", "dep:sha2", "dep:tokio", "dep:serde_json", "dep:base64"]
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 rsa = { version = "0.9", features = ["pem"] }

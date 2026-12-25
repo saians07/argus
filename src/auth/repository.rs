@@ -33,6 +33,11 @@ pub trait UserRepository: Send + Sync {
     /// User yang dibuat WAJIB berstatus `email_verified = false`.
     /// Email sudah dinormalisasi (trim + lowercase) oleh Argus; implementasi harus
     /// menjaga keunikan email dan mengembalikan error jika sudah ada.
+    ///
+    /// Keunikan harus sejalan dengan `find_by_email`: email yang tidak ditemukan harus bisa
+    /// didaftarkan. Dengan soft delete, buat unik hanya untuk baris yang belum dihapus; kalau
+    /// tidak, `register` menjadi error dan membocorkan akun yang pernah ada. Hal yang sama
+    /// berlaku untuk `find_by_identity` dan identitas SSO.
     async fn create(
         &self,
         email: &str,

@@ -185,6 +185,7 @@ impl UserRepository for MyUserRepo {
     async fn find_by_id(&self, id: i64) -> Result<Option<AuthUser>, ArgusErr> { todo!() }
     async fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, ArgusErr> { todo!() }
     // Registrasi password: email_verified HARUS false.
+    // Dengan soft delete: UNIQUE hanya untuk baris yang belum dihapus, sejalan dengan find_by_email.
     async fn create(&self, email: &str, fullname: &str, password_hash: &str) -> Result<AuthUser, ArgusErr> { todo!() }
     // SSO: identitas disimpan sebagai (issuer, subject), bukan email.
     async fn find_by_identity(&self, issuer: &str, subject: &str) -> Result<Option<AuthUser>, ArgusErr> { todo!() }
@@ -232,7 +233,7 @@ let config = AuthConfig {
         access_token_ttl: Duration::from_secs(900),     // maks. 1 jam
         refresh_token_ttl: Duration::from_secs(604800), // maks. 90 hari, per token
         session_max_lifetime: Duration::from_secs(2_592_000), // umur ABSOLUT sesi (30 hari), maks. 365 hari
-        audience: "my-app".into(), // token dari app lain ditolak
+        audience: "my-app".into(), // token dari app lain ditolak; tidak boleh memuat '#'
         issuer: "argus".into(),
     },
     oidc: None, // atau Some(OidcConfig::google(client_id, client_secret, redirect_uri))
@@ -278,6 +279,7 @@ Kebijakan akun SSO:
 - email wajib `email_verified = true` di IdP; untuk Google, claim `hd` (hosted domain) wajib ada dan termasuk `allowed_domains` (`require_hosted_domain`, default aktif; akun Gmail pribadi dengan email berdomain perusahaan ditolak); issuer dan redirect URI wajib `https` (HTTP hanya untuk loopback);
 - identitas disimpan sebagai `(issuer, sub)`; email hanya dipakai untuk menautkan **sekali** ke akun lokal yang emailnya sudah terverifikasi;
 - akun lokal hasil registrasi password (email belum terverifikasi) **diambil alih** oleh pemilik email yang terbukti lewat IdP: password lama dihapus dan semua sesi lamanya dicabut. Ini mencegah squatting (orang lain mendaftar dengan email Anda lalu mengunci Anda). Argus tidak bisa membersihkan **data aplikasi** buatan squatter; `SsoOutcome::Reclaimed` memberi tahu kapan konsumen wajib membersihkannya dan mengabari pemilik email;
+- untuk Google, pencocokan ke akun lokal lewat email hanya dilakukan bila Google berwenang atas alamat itu: `hd` sama dengan domain email (atau terdaftar di `allowed_domains`), atau alamatnya `@gmail.com`. Berlaku juga saat `allowed_domains` kosong. Akun Google pribadi beralamat `@corp.id` ditolak (403), jadi mantan karyawan tidak bisa mengambil alih akun;
 - menautkan identitas ke akun terverifikasi juga **menghapus password lama dan mencabut semua sesi**, supaya penyerang yang mendaftar lebih dulu tidak tetap punya akses;
 - akun baru **tidak** dibuat otomatis secara default. Aktifkan dengan `OidcConfig::google(..).with_allowed_domains(vec!["corp.id".into()]).with_auto_provision(true)` — auto-provisioning mewajibkan daftar domain;
 - gerbang `email_verified` dan `allowed_domains` dicek sebelum login lewat identitas yang sudah tertaut: user yang email IdP-nya berubah domain atau jadi tidak terverifikasi akan ditolak (fail-closed).
@@ -296,6 +298,7 @@ Kebijakan akun SSO:
 - JWT memuat `iss`, `aud`, `jti`; leeway 30 detik. Access token stateless: tetap valid sampai `exp` setelah logout — TTL maksimal 1 jam, atau denylist `jti` bila perlu cabut instan.
 - `Debug` untuk `AuthUser`, `StoredToken`, dan `OidcSession` menyamarkan hash/token/rahasia sehingga aman dari `tracing::debug!(?x)`.
 - **Rate limiting tidak termasuk** — pasang di layer HTTP konsumen (per IP dan per email).
+- **Kirim ulang email verifikasi WAJIB dibatasi oleh konsumen.** `register` dan `request_email_verification` tidak punya cooldown: tiap panggilan untuk email yang belum terverifikasi menghasilkan token baru, sehingga tanpa batas siapa pun bisa membanjiri kotak masuk korban lewat server Anda. Batasi **pengiriman** per alamat email (gabungan kedua endpoint, mis. 1 per menit dan 5 per hari) dan per IP. Saat batas tercapai, lewati pengirimannya tanpa mengubah respons HTTP, agar tidak menjadi oracle enumerasi. Token lama tetap berlaku sampai `email_verification_ttl` atau sampai salah satunya dipakai.
 - Belum ada: rate limiting, reset password, rotasi key penandatangan JWT (`kid`), rehash otomatis saat parameter Argon2 berubah, `zeroize` untuk secret di memori.
 - Jangan commit key; `*.pem`, `*.key`, dan `.env*` sudah ada di `.gitignore`.
 

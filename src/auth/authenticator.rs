@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::{
-    config::AuthConfig,
+    config::{AuthConfig, GOOGLE_ISSUER},
     jwt::{JwtManager, MAX_EMAIL_VERIFICATION_TTL, MAX_REFRESH_TOKEN_TTL, MAX_SESSION_LIFETIME},
     models::{AuthUser, Claims, OidcSession, OidcUser, Registration, SsoLogin, SsoOutcome, TokenPair},
     oidc::OidcClient,
@@ -21,6 +21,26 @@ struct OidcPolicy {
     allowed_domains: Vec<String>,
     auto_provision: bool,
     require_hosted_domain: bool,
+}
+
+impl OidcPolicy {
+    /// Apakah IdP berwenang atas email ini, sehingga boleh dipakai mencocokkan akun lokal?
+    ///
+    /// `email_verified` saja tidak cukup di Google: akun PRIBADI bisa dibuat dengan alamat
+    /// `@corp.id` dan tetap terverifikasi setelah pemiliknya keluar dari perusahaan. Google hanya
+    /// berwenang atas `@gmail.com` dan domain Workspace (`hd`). `hd` yang terdaftar di
+    /// `allowed_domains` diterima untuk domain sekunder Workspace yang sama.
+    fn email_is_authoritative(&self, identity: &OidcUser, email: &str) -> bool {
+        if !self.require_hosted_domain && identity.issuer != GOOGLE_ISSUER {
+            return true;
+        }
+        let domain = email.rsplit('@').next().unwrap_or_default();
+        domain == "gmail.com"
+            || identity
+                .hosted_domain
+                .as_deref()
+                .is_some_and(|hd| hd == domain || self.allowed_domains.iter().any(|d| d == hd))
+    }
 }
 
 /// Fasad utama autentikasi Argus.
@@ -131,6 +151,9 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
     ///
     /// Password di sini bersifat sementara: yang berlaku setelah verifikasi adalah password yang
     /// diberikan ke `verify_email`.
+    ///
+    /// Tidak ada cooldown: tiap panggilan untuk email yang belum terverifikasi menghasilkan token
+    /// baru. Konsumen WAJIB membatasi pengiriman email per alamat dan per IP.
     pub async fn register(
         &self,
         email: &str,
@@ -176,15 +199,18 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
 
     /// Buat token verifikasi baru (kirim ulang). Mengembalikan `Some` hanya untuk akun aktif yang
     /// emailnya belum terverifikasi; `None` untuk selainnya. Respons HTTP harus tetap generik.
+    /// Tidak ada cooldown: konsumen WAJIB membatasi pengiriman email per alamat dan per IP.
     pub async fn request_email_verification(&self, email: &str) -> Result<Option<String>, ArgusErr> {
         let email = normalize_email(email)?;
-        match self.users.find_by_email(&email).await? {
-            Some(u) if u.is_active && !u.email_verified => Ok(Some(
-                self.jwt
-                    .sign_email_verification(u.id, &u.email, self.email_verification_ttl)?,
-            )),
-            _ => Ok(None),
-        }
+        let user = self.users.find_by_email(&email).await?;
+        // Selalu ditandatangani, juga bila hasilnya dibuang, agar waktunya sama di semua jalur.
+        let token = self.jwt.sign_email_verification(
+            user.as_ref().map_or(0, |u| u.id),
+            &email,
+            self.email_verification_ttl,
+        )?;
+        // `email` harus persis sama dengan yang tersimpan, karena dicocokkan lagi oleh verify_email
+        Ok(user.filter(|u| u.is_active && !u.email_verified).map(|_| token))
     }
 
     /// Konfirmasi kepemilikan email dari token yang dikirim lewat `register` /
@@ -223,7 +249,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         password::validate_attempt(password)?;
 
         let Some(user) = self.users.find_by_email(&email).await? else {
-            password::verify_dummy_async(&self.password_limit, password.to_owned()).await;
+            password::verify_dummy_async(&self.password_limit, password.to_owned()).await?;
             return Err(ArgusErr::UNAUTHENTICATED);
         };
 
@@ -388,7 +414,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         {
             (u, SsoOutcome::Existing)
         } else if let Some(u) = self.users.find_by_email(&email).await? {
-            if !u.is_active {
+            if !u.is_active || !policy.email_is_authoritative(&identity, &email) {
                 return Err(ArgusErr::FORBIDDEN);
             }
             let outcome = if u.email_verified {
@@ -1184,6 +1210,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saturated_password_queue_does_not_reveal_accounts() {
+        let a = auth().await;
+        a.register("known@x.io", PW, "K").await.unwrap();
+        let _busy = a.password_limit.acquire_many(4).await.unwrap();
+        tokio::time::pause(); // batas tunggu antrian 10 detik terlewati seketika
+        for email in ["known@x.io", "unknown@x.io"] {
+            assert_eq!(code(a.login(email, PW).await), 503, "{email}");
+        }
+    }
+
+    #[tokio::test]
+    async fn audience_cannot_collide_with_the_verification_audience() {
+        for aud in ["app#email-verification", "app#x", "#"] {
+            let c = config(&keys().a_priv, &keys().a_pub, aud, 900);
+            assert!(ArgusAuth::new(c, Users::default(), Tokens::default()).await.is_err(), "{aud}");
+        }
+    }
+
+    #[tokio::test]
     async fn login_loses_against_concurrent_deactivation_or_password_change() {
         let changes: [fn(&mut AuthUser); 2] = [|u| u.is_active = false, |u| u.password_hash.clear()];
         for change in changes {
@@ -1225,6 +1270,56 @@ mod tests {
         let mut ok = idp("emp@corp.id", true, "s3");
         ok.hosted_domain = Some("corp.id".into());
         assert!(a.sso_login(ok).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn google_email_links_only_when_google_is_authoritative_for_it() {
+        // (issuer Google?, flag, allowed_domains, email, hd, boleh ditautkan?)
+        let cases: [(bool, bool, &[&str], &str, Option<&str>, bool); 9] = [
+            (true, true, &[], "bos@corp.id", None, false), // default google(): akun pribadi mantan karyawan
+            (true, false, &[], "bos@corp.id", None, false), // flag dimatikan pun tetap ditolak
+            (true, false, &["corp.id"], "bos@corp.id", None, false),
+            (true, true, &[], "bos@corp.id", Some("evil.com"), false),
+            (true, true, &[], "bos@corp.id", Some("corp.id"), true),
+            (true, true, &[], "bos@gmail.com", None, true),
+            (true, true, &["corp.id", "corp.co"], "bos@corp.co", Some("corp.id"), true), // domain sekunder
+            (false, true, &[], "bos@corp.id", None, false),
+            (false, false, &[], "bos@corp.id", None, true), // IdP lain tanpa konsep `hd`
+        ];
+        for (google, flag, domains, email, hd, allowed) in cases {
+            for verified in [true, false] {
+                let ctx = format!("google={google} flag={flag} {domains:?} {email} hd={hd:?} verified={verified}");
+                let mut a = auth_sso(false, domains).await;
+                a.oidc_policy.as_mut().unwrap().require_hosted_domain = flag;
+                a.users.insert(email, "Bos", "owner-hash", verified).unwrap();
+                let mut id = idp(email, true, "sub");
+                id.hosted_domain = hd.map(Into::into);
+                if google {
+                    id.issuer = GOOGLE_ISSUER.into();
+                }
+                assert_eq!(a.sso_login(id).await.is_ok(), allowed, "{ctx}");
+                let kept = a.users.users.lock().unwrap()[0].password_hash == "owner-hash";
+                assert_eq!(kept, !allowed, "password pemilik: {ctx}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn resend_verification_takes_similar_time_for_every_email() {
+        let a = auth().await;
+        a.users.insert("pending@x.io", "P", "h", false).unwrap();
+        a.users.insert("done@x.io", "D", "h", true).unwrap();
+        // diselang-seling dan diambil minimumnya, supaya beban mesin tidak ikut terukur
+        let mut best = [StdDuration::MAX; 3];
+        for _ in 0..60 {
+            for (i, email) in ["pending@x.io", "done@x.io", "nobody@x.io"].into_iter().enumerate() {
+                let start = std::time::Instant::now();
+                a.request_email_verification(email).await.unwrap();
+                best[i] = best[i].min(start.elapsed());
+            }
+        }
+        println!("TIMING kirim ulang: {best:?}");
+        assert!(best[1] * 2 > best[0] && best[2] * 2 > best[0], "{best:?}");
     }
 
     #[tokio::test]
