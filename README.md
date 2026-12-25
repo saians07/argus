@@ -196,8 +196,9 @@ impl UserRepository for MyUserRepo {
     // Ambil alih akun yang emailnya BELUM terverifikasi, dalam satu transaksi dan hanya jika masih
     // belum terverifikasi: kosongkan password_hash, set email_verified, tautkan identitas.
     async fn claim_unverified_with_identity(&self, user_id: i64, issuer: &str, subject: &str) -> Result<(), ArgusErr> { todo!() }
-    // Idempoten: tidak error bila sudah terverifikasi.
-    async fn mark_email_verified(&self, user_id: i64) -> Result<(), ArgusErr> { todo!() }
+    // Atomik: UPDATE users SET password_hash = $2, email_verified = true
+    //   WHERE id = $1 AND NOT email_verified AND is_active. true = ada baris yang berubah.
+    async fn verify_email_with_password(&self, user_id: i64, password_hash: &str) -> Result<bool, ArgusErr> { todo!() }
 }
 
 #[async_trait]
@@ -236,20 +237,22 @@ let config = AuthConfig {
     },
     oidc: None, // atau Some(OidcConfig::google(client_id, client_secret, redirect_uri))
     max_concurrent_password_ops: 4, // batas hash/verify Argon2 paralel (1..=64)
-    require_verified_email: true,   // login/refresh butuh email terverifikasi (403 bila belum)
+    require_verified_email: true,   // login/refresh butuh email terverifikasi (login 401, refresh 403 bila belum)
     email_verification_ttl: Duration::from_secs(86400), // maks. 7 hari
 };
 
 let auth = ArgusAuth::new(config, my_user_repo, my_token_store).await?;
 
-// Registrasi: respons HTTP HARUS identik untuk kedua hasil (anti-enumerasi)
+// Registrasi: respons HTTP HARUS identik untuk semua hasil (anti-enumerasi)
 match auth.register("user@example.com", "correct-horse-battery", "Alice").await? {
-    Registration::Created { email, verification_token } => { /* kirim tautan berisi verification_token ke `email` */ }
+    Registration::Created { email, verification_token }
+    | Registration::AwaitingVerification { email, verification_token } => { /* kirim tautan berisi verification_token ke `email` */ }
     Registration::AlreadyRegistered { email } => { /* kirim email "seseorang mencoba mendaftar dengan alamat ini" */ }
 }
-auth.verify_email(&token_dari_tautan).await?;            // idempoten; 401 bila invalid/kedaluwarsa
+// Halaman tautan meminta password: hanya pembuka tautan yang terbukti pemilik email
+auth.verify_email(&token_dari_tautan, "correct-horse-battery").await?; // sekali pakai; 401 bila invalid/kedaluwarsa/terpakai
 let resend = auth.request_email_verification(email).await?; // Some(token) hanya untuk akun aktif yang belum terverifikasi
-let tokens = auth.login("user@example.com", "correct-horse-battery").await?; // 403 bila email belum terverifikasi
+let tokens = auth.login("user@example.com", "correct-horse-battery").await?; // 401 juga bila email belum terverifikasi
 let claims = auth.verify_token(&tokens.access_token)?;  // 401 jika tidak valid
 let tokens = auth.refresh(&tokens.refresh_token).await?; // rotasi
 auth.logout(&tokens.refresh_token).await?;               // cabut seluruh sesi (family)
@@ -263,26 +266,32 @@ auth.revoke_all_sessions(user_id).await?;                // cabut semua sesi use
 let (url, session) = auth.oidc_authorization_url()?;
 
 // 2. Callback: `code` dan `state` dari query string
-let tokens = auth.oidc_callback(&code, &state, &session).await?;
+let login = auth.oidc_callback(&code, &state, &session).await?;
+if login.outcome == SsoOutcome::Reclaimed {
+    // WAJIB: akun ini mungkin dibuat squatter. Hapus data aplikasi milik login.user_id
+    // yang dibuat sebelum ini (profil, API key, webhook, ...) dan beri tahu pemilik email.
+}
+let tokens = login.tokens;
 ```
 
 Kebijakan akun SSO:
 - email wajib `email_verified = true` di IdP; untuk Google, claim `hd` (hosted domain) wajib ada dan termasuk `allowed_domains` (`require_hosted_domain`, default aktif; akun Gmail pribadi dengan email berdomain perusahaan ditolak); issuer dan redirect URI wajib `https` (HTTP hanya untuk loopback);
 - identitas disimpan sebagai `(issuer, sub)`; email hanya dipakai untuk menautkan **sekali** ke akun lokal yang emailnya sudah terverifikasi;
-- akun lokal hasil registrasi password (email belum terverifikasi) **diambil alih** oleh pemilik email yang terbukti lewat IdP: password lama dihapus dan semua sesi lamanya dicabut. Ini mencegah squatting (orang lain mendaftar dengan email Anda lalu mengunci Anda). Beri tahu pemilik email di sisi aplikasi Anda;
+- akun lokal hasil registrasi password (email belum terverifikasi) **diambil alih** oleh pemilik email yang terbukti lewat IdP: password lama dihapus dan semua sesi lamanya dicabut. Ini mencegah squatting (orang lain mendaftar dengan email Anda lalu mengunci Anda). Argus tidak bisa membersihkan **data aplikasi** buatan squatter; `SsoOutcome::Reclaimed` memberi tahu kapan konsumen wajib membersihkannya dan mengabari pemilik email;
 - menautkan identitas ke akun terverifikasi juga **menghapus password lama dan mencabut semua sesi**, supaya penyerang yang mendaftar lebih dulu tidak tetap punya akses;
 - akun baru **tidak** dibuat otomatis secara default. Aktifkan dengan `OidcConfig::google(..).with_allowed_domains(vec!["corp.id".into()]).with_auto_provision(true)` — auto-provisioning mewajibkan daftar domain;
 - gerbang `email_verified` dan `allowed_domains` dicek sebelum login lewat identitas yang sudah tertaut: user yang email IdP-nya berubah domain atau jadi tidak terverifikasi akan ditolak (fail-closed).
 
 **Keamanan bawaan:**
 - Password minimal 12 **karakter** (maks. 1024 byte); pola lemah ditolak (<4 karakter unik, deret naik/turun, kata umum + angka/simbol). Tidak ada cek breached-password (HIBP). Argon2id dijalankan di `spawn_blocking` dengan batas konkurensi yang tetap berlaku walau request dibatalkan (permit dipegang closure), dan batas tunggu antrian 10 detik yang menghasilkan `503 UNAVAILABLE`; login tidak membocorkan keberadaan/status akun tanpa password yang benar; hash rusak di storage = 401.
-- **Verifikasi email** dengan token JWT bertanda tangan (tanpa tabel tambahan, audience khusus sehingga tidak tertukar dengan access token, tanpa leeway). `register` tidak pernah error untuk email yang sudah ada dan memproses waktu yang sama, jadi tidak ada enumerasi lewat pendaftaran. Argus tidak mengirim email; konsumen yang mengirim `verification_token`. Untuk user lama (`email_verified = false`), set terverifikasi sebelum mengaktifkan `require_verified_email`.
+- **Verifikasi email** dengan token JWT bertanda tangan (tanpa tabel tambahan, audience khusus sehingga tidak tertukar dengan access token, tanpa leeway). `register` tidak pernah error untuk email yang sudah ada, dan `login` menjawab 401 untuk akun yang belum terverifikasi, sehingga daftar-lalu-login tidak membocorkan email mana yang terdaftar. Syaratnya: `require_verified_email = true`, respons HTTP identik untuk semua varian `Registration`, dan pengiriman email dilakukan di background. Dengan `require_verified_email = false`, enumerasi lewat daftar-lalu-login **tidak bisa dicegah**. Sisa selisih waktu di dalam `register` hanya satu INSERT.
+- **Squatting tanpa SSO:** pemilik email cukup mendaftar lagi (atau minta kirim ulang), lalu menetapkan password-nya sendiri di `verify_email`. Password pendaftar pertama tertimpa dan sesinya dicabut. Nama (`fullname`) dari pendaftar pertama tetap tersimpan, dan bila `require_verified_email = false` data aplikasi buatannya juga, jadi bersihkan setelah `verify_email`. Argus tidak mengirim email; konsumen yang mengirim `verification_token`. Untuk user lama (`email_verified = false`), set terverifikasi sebelum mengaktifkan `require_verified_email`.
 - Email dinormalisasi (trim + lowercase) dan divalidasi bentuknya; nama maks. 200 karakter tanpa karakter kontrol.
 - Refresh token disimpan sebagai hash SHA-256, dikonsumsi atomik, dan **pemakaian ulang token lama mencabut seluruh sesi** (family). Klien yang mengirim refresh ganda paralel akan kehilangan sesinya.
 - Sesi punya **umur absolut** (`session_max_lifetime`) yang tidak bergeser saat rotasi.
 - Logout/revoke yang berjalan bersamaan dengan refresh tidak bisa kalah: `consume` menolak family yang dicabut, dan Argus memeriksa tombstone lagi setelah `consume` dan setelah `store()`. Pemakaian ulang token dicatat (`tracing::warn!` dengan `user_id`).
 - **Retensi:** baris token dan family yang sudah dipakai/dicabut harus disimpan minimal sampai `family_expires_at`; deteksi reuse bergantung padanya. Purge hanya family yang sudah lewat `family_expires_at`.
-- `refresh()` menolak user nonaktif dan mencabut semua sesinya.
+- `refresh()` menolak user nonaktif dan mencabut semua sesinya. Setelah menyimpan sesi, Argus membaca ulang user: login yang berbalapan dengan deaktivasi atau ganti password dibatalkan.
 - `ArgusAuth::new` menolak audience/issuer kosong, TTL di luar batas, RSA < 2048 bit, dan pasangan key yang tidak cocok.
 - JWT memuat `iss`, `aud`, `jti`; leeway 30 detik. Access token stateless: tetap valid sampai `exp` setelah logout — TTL maksimal 1 jam, atau denylist `jti` bila perlu cabut instan.
 - `Debug` untuk `AuthUser`, `StoredToken`, dan `OidcSession` menyamarkan hash/token/rahasia sehingga aman dari `tracing::debug!(?x)`.

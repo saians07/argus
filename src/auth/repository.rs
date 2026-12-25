@@ -83,6 +83,15 @@ pub trait UserRepository: Send + Sync {
         subject: &str,
     ) -> Result<(), ArgusErr>;
 
-    /// Tandai email user terverifikasi. Idempoten: tidak error bila sudah terverifikasi.
-    async fn mark_email_verified(&self, user_id: i64) -> Result<(), ArgusErr>;
+    /// Selesaikan verifikasi email: set `password_hash` ke nilai baru DAN `email_verified = true`
+    /// dalam SATU statement/transaksi, hanya jika akun masih belum terverifikasi dan aktif.
+    ///
+    /// Password lama wajib tertimpa: ia dibuat oleh pendaftar yang belum tentu pemilik email.
+    /// `true` jika baris berubah; `false` jika tidak (sudah terverifikasi, nonaktif, atau tidak
+    /// ada), tanpa mengubah apa pun. Inilah yang membuat token verifikasi sekali pakai.
+    async fn verify_email_with_password(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+    ) -> Result<bool, ArgusErr>;
 }

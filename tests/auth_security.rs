@@ -105,9 +105,14 @@ impl UserRepository for Users {
         self.identities.lock().unwrap().push((iss.into(), sub.into(), u.id));
         Ok(u)
     }
-    async fn mark_email_verified(&self, uid: i64) -> Result<(), ArgusErr> {
-        self.rows.lock().unwrap().iter_mut().find(|u| u.id == uid).ok_or(ArgusErr::NOTFOUND)?.email_verified = true;
-        Ok(())
+    async fn verify_email_with_password(&self, uid: i64, hash: &str) -> Result<bool, ArgusErr> {
+        let mut rows = self.rows.lock().unwrap();
+        let Some(u) = rows.iter_mut().find(|u| u.id == uid && u.is_active && !u.email_verified) else {
+            return Ok(false);
+        };
+        u.password_hash = hash.into();
+        u.email_verified = true;
+        Ok(true)
     }
     async fn claim_unverified_with_identity(&self, uid: i64, iss: &str, sub: &str) -> Result<(), ArgusErr> {
         let mut rows = self.rows.lock().unwrap();
@@ -312,7 +317,7 @@ async fn a1_pre_hijack_squatter_is_evicted_by_the_real_owner() {
 
     // pemilik email sungguhan (dibuktikan IdP) masuk: akun diambil alih, bukan ditolak (anti-lockout)
     let owner = a.oidc_callback("code", "S", &session()).await.unwrap();
-    assert!(a.verify_token(&owner.access_token).is_ok());
+    assert!(a.verify_token(&owner.tokens.access_token).is_ok());
 
     assert_eq!(code(a.login("victim@corp.id", "attacker-pw-123").await), 401, "password penyerang harus mati");
     assert_eq!(code(a.refresh(&attacker.refresh_token).await), 401, "sesi penyerang harus dicabut");
@@ -437,7 +442,7 @@ async fn b5_register_responses_do_not_reveal_existing_accounts() {
     let again = a.register("ada@x.io", PW, "u").await;
     // keduanya Ok (tidak ada 400 untuk duplikat); hanya varian-nya yang beda, untuk email yang dikirim konsumen
     assert!(matches!(first, Ok(Registration::Created { .. })));
-    assert!(matches!(again, Ok(Registration::AlreadyRegistered { .. })));
+    assert!(matches!(again, Ok(Registration::AwaitingVerification { .. })));
 
     // waktu proses sebanding: keduanya menjalankan hash Argon2
     let t = Instant::now();
@@ -460,7 +465,7 @@ async fn a9_invalid_token_is_401() {
 async fn b4_email_case_does_not_create_duplicate_account() {
     let (a, u, _) = mk(None).await;
     a.register("user@x.io", PW, "u").await.unwrap();
-    assert!(matches!(a.register("User@X.io", PW, "u").await, Ok(Registration::AlreadyRegistered { .. })));
+    assert!(matches!(a.register("User@X.io", PW, "u").await, Ok(Registration::AwaitingVerification { .. })));
     assert_eq!(u.len(), 1);
     assert!(a.login("USER@x.io", PW).await.is_ok());
 }
@@ -568,7 +573,7 @@ async fn safe_jwt_controls() {
     assert!(a.verify_token(&sign(&w, &rs, Algorithm::RS256)).is_err(), "kedaluwarsa");
 
     // alg confusion: HS256 dengan public key sebagai secret
-    let hs = EncodingKey::from_secret(pair("app").public_pem.as_bytes());
+    let hs = EncodingKey::from_secret(pair("app").public_pem.as_bytes()).unwrap();
     assert!(a.verify_token(&sign(&ok, &hs, Algorithm::HS256)).is_err());
     // alg none
     let t = sign(&ok, &rs, Algorithm::RS256);

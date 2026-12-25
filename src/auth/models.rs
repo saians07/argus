@@ -25,13 +25,38 @@ pub struct TokenPair {
     pub expires_in: u64,
 }
 
-/// Hasil `register`. Konsumen WAJIB memberi respons HTTP yang identik untuk kedua kasus
+/// Hasil `oidc_callback`. Berisi token, jadi sengaja tanpa `Debug`/`Serialize`.
+pub struct SsoLogin {
+    pub tokens: TokenPair,
+    pub user_id: i64,
+    pub outcome: SsoOutcome,
+}
+
+/// Apa yang terjadi pada akun saat login SSO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsoOutcome {
+    /// Identitas sudah tertaut sebelumnya; login biasa.
+    Existing,
+    /// Akun baru dibuat (`auto_provision`).
+    Provisioned,
+    /// Identitas ditautkan ke akun terverifikasi; password lama dan semua sesi dihapus.
+    Linked,
+    /// Akun yang emailnya BELUM terverifikasi diambil alih pemilik email. Pembuatnya bisa orang
+    /// lain: konsumen WAJIB membersihkan data aplikasi milik `user_id` yang dibuat sebelum ini
+    /// (profil, API key, webhook, undangan, dsb.) dan memberi tahu pemilik email.
+    Reclaimed,
+}
+
+/// Hasil `register`. Konsumen WAJIB memberi respons HTTP yang identik untuk semua kasus
 /// (anti-enumerasi) dan hanya membedakannya lewat email yang dikirim ke alamat tersebut.
 #[derive(Clone)]
 pub enum Registration {
     /// Akun baru dibuat. Kirim `verification_token` ke `email` (mis. sebagai tautan).
     Created { email: String, verification_token: String },
-    /// Email sudah terdaftar. Jangan beri tahu lewat respons HTTP; kirim email
+    /// Akun sudah ada tetapi emailnya belum terverifikasi (pendaftar lama, atau squatter).
+    /// Tidak ada data yang diubah; kirim `verification_token` ke `email` seperti `Created`.
+    AwaitingVerification { email: String, verification_token: String },
+    /// Email sudah terdaftar dan terverifikasi (atau akunnya nonaktif). Jangan beri tahu lewat respons HTTP; kirim email
     /// "seseorang mencoba mendaftar dengan alamat ini" ke `email`.
     AlreadyRegistered { email: String },
 }
@@ -41,6 +66,11 @@ impl std::fmt::Debug for Registration {
         match self {
             Self::Created { email, .. } => f
                 .debug_struct("Created")
+                .field("email", email)
+                .field("verification_token", &"<redacted>")
+                .finish(),
+            Self::AwaitingVerification { email, .. } => f
+                .debug_struct("AwaitingVerification")
                 .field("email", email)
                 .field("verification_token", &"<redacted>")
                 .finish(),
