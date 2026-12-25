@@ -8,3 +8,6 @@ pub mod logs;
 
 #[cfg(feature = "scheduler")]
 pub mod schedulers;
+
+#[cfg(feature = "auth")]
+pub mod auth;
