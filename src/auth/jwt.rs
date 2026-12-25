@@ -1,16 +1,21 @@
 use std::time::Duration;
 
 use chrono::Utc;
+use rand::{Rng, distributions::Alphanumeric};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 
 use super::models::Claims;
 use crate::errors::error::ArgusErr;
+
+pub(super) const MAX_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const MAX_REFRESH_TOKEN_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 pub(super) struct JwtManager {
     encoding_key: EncodingKey,
     decoding_key: DecodingKey,
     access_token_ttl: Duration,
     audience: String,
+    issuer: String,
 }
 
 impl JwtManager {
@@ -19,17 +24,42 @@ impl JwtManager {
         public_key_pem: &str,
         access_token_ttl: Duration,
         audience: String,
+        issuer: String,
     ) -> Result<Self, ArgusErr> {
         let encoding_key = EncodingKey::from_rsa_pem(private_key_pem.as_bytes())
             .map_err(|e| ArgusErr::operation("Failed to load RSA private key", e))?;
         let decoding_key = DecodingKey::from_rsa_pem(public_key_pem.as_bytes())
             .map_err(|e| ArgusErr::operation("Failed to load RSA public key", e))?;
-        Ok(Self {
+
+        if audience.trim().is_empty() {
+            return Err(ArgusErr::operation_ori("JWT audience must not be empty"));
+        }
+        if issuer.trim().is_empty() {
+            return Err(ArgusErr::operation_ori("JWT issuer must not be empty"));
+        }
+        if access_token_ttl.is_zero() || access_token_ttl > MAX_ACCESS_TOKEN_TTL {
+            return Err(ArgusErr::operation_ori(
+                "Access token TTL must be > 0 and <= 24 hours",
+            ));
+        }
+
+        let manager = Self {
             encoding_key,
             decoding_key,
             access_token_ttl,
             audience,
-        })
+            issuer,
+        };
+
+        // Fail-early: key lemah (<2048 bit) gagal di sign, key tidak berpasangan gagal di verify.
+        let probe = manager
+            .sign(0, "probe@argus.invalid")
+            .map_err(|e| ArgusErr::operation("RSA private key rejected (need >= 2048-bit RSA)", e))?;
+        manager
+            .verify(&probe)
+            .map_err(|_| ArgusErr::operation_ori("JWT private and public key do not match"))?;
+
+        Ok(manager)
     }
 
     pub fn sign(&self, user_id: i64, email: &str) -> Result<String, ArgusErr> {
@@ -37,6 +67,12 @@ impl JwtManager {
         let claims = Claims {
             sub: user_id,
             email: email.to_owned(),
+            iss: self.issuer.clone(),
+            jti: rand::thread_rng()
+                .sample_iter(&Alphanumeric)
+                .take(24)
+                .map(char::from)
+                .collect(),
             aud: self.audience.clone(),
             iat: now,
             exp: now + self.access_token_ttl.as_secs(),
@@ -49,9 +85,10 @@ impl JwtManager {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.validate_exp = true;
         validation.set_audience(&[&self.audience]);
+        validation.set_issuer(&[&self.issuer]);
         decode::<Claims>(token, &self.decoding_key, &validation)
             .map(|data| data.claims)
-            .map_err(|e| ArgusErr::operation("Invalid or expired token", e))
+            .map_err(|_| ArgusErr::UNAUTHENTICATED)
     }
 
     pub fn access_token_ttl_secs(&self) -> u64 {

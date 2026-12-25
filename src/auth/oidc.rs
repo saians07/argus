@@ -1,90 +1,243 @@
-use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, RedirectUrl, Scope,
-    TokenResponse,
-    core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
-    reqwest::async_http_client,
+use std::{
+    sync::RwLock,
+    time::{Duration, Instant},
 };
 
-use super::{config::OidcConfig, models::OidcUser};
+use openidconnect::{
+    AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
+    EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
+    TokenResponse,
+    core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
+    reqwest,
+    ClaimsVerificationError, SignatureVerificationError,
+};
+
+use super::{
+    config::OidcConfig,
+    models::{OidcSession, OidcUser},
+};
 use crate::errors::error::ArgusErr;
 
+type Client = CoreClient<
+    EndpointSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointNotSet,
+    EndpointMaybeSet,
+    EndpointMaybeSet,
+>;
+
+const METADATA_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+const FORCED_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(60);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct State {
+    client: Client,
+    fetched_at: Instant,
+}
+
 pub(super) struct OidcClient {
-    client: CoreClient,
+    http: reqwest::Client,
+    issuer: IssuerUrl,
+    client_id: ClientId,
+    client_secret: ClientSecret,
+    redirect: RedirectUrl,
+    state: RwLock<State>,
 }
 
 impl OidcClient {
     pub async fn new(config: &OidcConfig) -> Result<Self, ArgusErr> {
         let issuer = IssuerUrl::new(config.issuer_url.clone())
-            .map_err(|e| ArgusErr::operation_ori(format!("Invalid OIDC issuer URL: {e}")))?;
-
-        let metadata = CoreProviderMetadata::discover_async(issuer, async_http_client)
-            .await
-            .map_err(|e| ArgusErr::operation_ori(format!("Failed to discover OIDC provider: {e}")))?;
-
+            .map_err(|_| ArgusErr::operation_ori("Invalid OIDC issuer URL"))?;
         let redirect = RedirectUrl::new(config.redirect_uri.clone())
-            .map_err(|e| ArgusErr::operation_ori(format!("Invalid redirect URI: {e}")))?;
+            .map_err(|_| ArgusErr::operation_ori("Invalid OIDC redirect URI"))?;
 
-        let client = CoreClient::from_provider_metadata(
-            metadata,
-            ClientId::new(config.client_id.clone()),
-            Some(ClientSecret::new(config.client_secret.clone())),
-        )
-        .set_redirect_uri(redirect);
+        // Redirect dimatikan untuk mencegah SSRF; timeout mencegah IdP macet menahan request.
+        let http = reqwest::ClientBuilder::new()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|_| ArgusErr::operation_ori("Failed to build OIDC HTTP client"))?;
 
-        Ok(Self { client })
+        let client_id = ClientId::new(config.client_id.clone());
+        let client_secret = ClientSecret::new(config.client_secret.clone());
+
+        let client = Self::discover(&http, &issuer, &client_id, &client_secret, &redirect).await?;
+
+        Ok(Self {
+            http,
+            issuer,
+            client_id,
+            client_secret,
+            redirect,
+            state: RwLock::new(State {
+                client,
+                fetched_at: Instant::now(),
+            }),
+        })
     }
 
-    /// Mengembalikan `(authorization_url, csrf_state, nonce)`.
-    /// Konsumen wajib menyimpan `csrf_state` dan `nonce` di session/cookie
-    /// untuk diverifikasi saat callback.
-    pub fn authorization_url(&self) -> (String, String, String) {
-        let (url, csrf, nonce) = self
-            .client
+    async fn discover(
+        http: &reqwest::Client,
+        issuer: &IssuerUrl,
+        client_id: &ClientId,
+        client_secret: &ClientSecret,
+        redirect: &RedirectUrl,
+    ) -> Result<Client, ArgusErr> {
+        let metadata = CoreProviderMetadata::discover_async(issuer.clone(), http)
+            .await
+            .map_err(|_| ArgusErr::operation_ori("Failed to discover OIDC provider"))?;
+
+        Ok(CoreClient::from_provider_metadata(
+            metadata,
+            client_id.clone(),
+            Some(client_secret.clone()),
+        )
+        .set_redirect_uri(redirect.clone()))
+    }
+
+    fn client(&self) -> Client {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).client.clone()
+    }
+
+    /// Ambil ulang metadata + JWKS. Dengan `force`, hanya jika refresh terakhir > 60 detik lalu.
+    async fn refresh(&self, force: bool) -> Result<bool, ArgusErr> {
+        {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let age = st.fetched_at.elapsed();
+            let needed = if force {
+                age >= FORCED_REFRESH_MIN_INTERVAL
+            } else {
+                age >= METADATA_MAX_AGE
+            };
+            if !needed {
+                return Ok(false);
+            }
+        }
+        let fresh = Self::discover(
+            &self.http,
+            &self.issuer,
+            &self.client_id,
+            &self.client_secret,
+            &self.redirect,
+        )
+        .await?;
+        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+        st.client = fresh;
+        st.fetched_at = Instant::now();
+        Ok(true)
+    }
+
+    /// Mengembalikan `(authorization_url, session)`. Konsumen wajib menyimpan `session`
+    /// dan memberikannya kembali saat callback.
+    pub fn authorization_url(&self) -> (String, OidcSession) {
+        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
+        let client = self.client();
+        let (url, csrf, nonce) = client
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
                 CsrfToken::new_random,
                 Nonce::new_random,
             )
+            .add_scope(Scope::new("openid".into()))
             .add_scope(Scope::new("email".into()))
             .add_scope(Scope::new("profile".into()))
+            .set_pkce_challenge(challenge)
             .url();
 
         (
             url.to_string(),
-            csrf.secret().to_owned(),
-            nonce.secret().to_owned(),
+            OidcSession {
+                csrf_state: csrf.secret().to_owned(),
+                nonce: nonce.secret().to_owned(),
+                pkce_verifier: verifier.secret().to_owned(),
+            },
         )
     }
 
-    /// Tukar authorization code dengan data user.
-    /// `nonce` harus sesuai dengan yang dikembalikan oleh `authorization_url`.
-    pub async fn exchange_code(&self, code: &str, nonce: &str) -> Result<OidcUser, ArgusErr> {
+    /// Tukar authorization code dengan identitas terverifikasi.
+    /// Verifikasi `state` CSRF dilakukan pemanggil.
+    pub async fn exchange_code(
+        &self,
+        code: &str,
+        session: &OidcSession,
+    ) -> Result<OidcUser, ArgusErr> {
+        self.refresh(false).await?;
+
         let token_response = self
-            .client
+            .client()
             .exchange_code(AuthorizationCode::new(code.to_owned()))
-            .request_async(async_http_client)
+            .map_err(|_| ArgusErr::operation_ori("OIDC provider has no token endpoint"))?
+            .set_pkce_verifier(PkceCodeVerifier::new(session.pkce_verifier.clone()))
+            .request_async(&self.http)
             .await
-            .map_err(|e| ArgusErr::operation_ori(format!("Failed to exchange OIDC code: {e}")))?;
+            .map_err(map_token_error)?;
 
-        let id_token = token_response
-            .id_token()
-            .ok_or_else(|| ArgusErr::operation_ori("Missing ID token in OIDC response"))?;
+        let id_token = token_response.id_token().ok_or(ArgusErr::UNAUTHENTICATED)?;
+        let nonce = Nonce::new(session.nonce.clone());
 
-        let claims = id_token
-            .claims(&self.client.id_token_verifier(), &Nonce::new(nonce.to_owned()))
-            .map_err(|e| ArgusErr::operation_ori(format!("Failed to verify ID token: {e}")))?;
+        let client = self.client();
+        let verified = id_token
+            .claims(&client.id_token_verifier(), &nonce)
+            .map(extract_user);
 
-        let email = claims
-            .email()
-            .map(|e| e.to_string())
-            .ok_or_else(|| ArgusErr::operation_ori("Missing email in OIDC claims"))?;
+        match verified {
+            Ok(user) => Ok(user),
+            Err(e) if is_key_error(&e) => {
+                // Kemungkinan rotasi kunci IdP: ambil JWKS baru lalu coba sekali lagi.
+                if !self.refresh(true).await? {
+                    return Err(ArgusErr::UNAUTHENTICATED);
+                }
+                let client = self.client();
+                id_token
+                    .claims(&client.id_token_verifier(), &nonce)
+                    .map(extract_user)
+                    .map_err(|_| ArgusErr::UNAUTHENTICATED)
+            }
+            Err(_) => Err(ArgusErr::UNAUTHENTICATED),
+        }
+    }
+}
 
-        let fullname = claims
-            .name()
-            .and_then(|n| n.get(None))
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| email.clone());
+fn extract_user(claims: &openidconnect::core::CoreIdTokenClaims) -> OidcUser {
+    let email = claims
+        .email()
+        .map(|e| e.as_str().to_owned())
+        .unwrap_or_default();
+    let fullname = claims
+        .name()
+        .and_then(|n| n.get(None))
+        .map(|n| n.as_str().to_owned())
+        .unwrap_or_else(|| email.clone());
 
-        Ok(OidcUser { email, fullname })
+    OidcUser {
+        issuer: claims.issuer().as_str().to_owned(),
+        subject: claims.subject().as_str().to_owned(),
+        email,
+        email_verified: claims.email_verified().unwrap_or(false),
+        fullname,
+    }
+}
+
+fn is_key_error(e: &ClaimsVerificationError) -> bool {
+    matches!(
+        e,
+        ClaimsVerificationError::SignatureVerification(
+            SignatureVerificationError::NoMatchingKey
+                | SignatureVerificationError::CryptoError(_)
+                | SignatureVerificationError::InvalidKey(_)
+        )
+    )
+}
+
+fn map_token_error<RE, T>(e: openidconnect::RequestTokenError<RE, T>) -> ArgusErr
+where
+    RE: std::error::Error + 'static,
+    T: openidconnect::ErrorResponse + 'static,
+{
+    match e {
+        // Code salah/kedaluwarsa/dipakai ulang => kegagalan autentikasi, bukan error server.
+        openidconnect::RequestTokenError::ServerResponse(_) => ArgusErr::UNAUTHENTICATED,
+        _ => ArgusErr::operation_ori("OIDC token request failed"),
     }
 }

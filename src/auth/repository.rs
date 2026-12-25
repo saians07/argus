@@ -19,6 +19,7 @@ use crate::errors::error::ArgusErr;
 ///             fullname: u.fullname,
 ///             is_active: u.is_active,
 ///             password_hash: u.password_hash,
+///             email_verified: u.email_verified_at.is_some(),
 ///         }))
 ///     }
 ///     // ...
@@ -28,11 +29,41 @@ use crate::errors::error::ArgusErr;
 pub trait UserRepository: Send + Sync {
     async fn find_by_id(&self, id: i64) -> Result<Option<AuthUser>, ArgusErr>;
     async fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, ArgusErr>;
-    /// `password_hash` sudah dalam format Argon2id. Kosong untuk user SSO.
+    /// Registrasi email/password. `password_hash` berformat Argon2id.
+    /// User yang dibuat WAJIB berstatus `email_verified = false`.
+    /// Email sudah dinormalisasi (trim + lowercase) oleh Argus; implementasi harus
+    /// menjaga keunikan email dan mengembalikan error jika sudah ada.
     async fn create(
         &self,
         email: &str,
         fullname: &str,
         password_hash: &str,
     ) -> Result<AuthUser, ArgusErr>;
+
+    /// Cari user berdasarkan identitas SSO `(issuer, subject)`.
+    async fn find_by_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<Option<AuthUser>, ArgusErr>;
+
+    /// Buat user baru dari SSO beserta identitasnya dalam SATU transaksi.
+    /// `password_hash` kosong dan `email_verified = true` (email sudah dibuktikan IdP).
+    async fn create_with_identity(
+        &self,
+        email: &str,
+        fullname: &str,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<AuthUser, ArgusErr>;
+
+    /// Tautkan identitas SSO ke user yang sudah ada. Implementasi wajib menjaga
+    /// `UNIQUE(issuer, subject)` dan `UNIQUE(user_id, issuer)`, serta mengembalikan error
+    /// jika user sudah punya identitas dari issuer tsb.
+    async fn link_identity(
+        &self,
+        user_id: i64,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(), ArgusErr>;
 }

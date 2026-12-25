@@ -172,7 +172,7 @@ async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 ```
 
-**Implement the two storage traits:**
+**Implement the two storage traits** (atau pakai `IrisUserRepository` / `IrisTokenStore` dari Iris):
 
 ```rust
 use argus::auth::{UserRepository, TokenStore, AuthUser, StoredToken};
@@ -180,21 +180,30 @@ use argus::errors::ArgusErr;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-struct MyUserRepo { /* your DB pool */ }
-struct MyTokenStore { /* your DB pool */ }
-
 #[async_trait]
 impl UserRepository for MyUserRepo {
     async fn find_by_id(&self, id: i64) -> Result<Option<AuthUser>, ArgusErr> { todo!() }
     async fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, ArgusErr> { todo!() }
+    // Registrasi password: email_verified HARUS false.
     async fn create(&self, email: &str, fullname: &str, password_hash: &str) -> Result<AuthUser, ArgusErr> { todo!() }
+    // SSO: identitas disimpan sebagai (issuer, subject), bukan email.
+    async fn find_by_identity(&self, issuer: &str, subject: &str) -> Result<Option<AuthUser>, ArgusErr> { todo!() }
+    // User baru + identitas dalam SATU transaksi; email_verified = true, password_hash kosong.
+    async fn create_with_identity(&self, email: &str, fullname: &str, issuer: &str, subject: &str) -> Result<AuthUser, ArgusErr> { todo!() }
+    // Wajib UNIQUE(issuer, subject) dan UNIQUE(user_id, issuer).
+    async fn link_identity(&self, user_id: i64, issuer: &str, subject: &str) -> Result<(), ArgusErr> { todo!() }
 }
 
 #[async_trait]
 impl TokenStore for MyTokenStore {
-    async fn store(&self, user_id: i64, token: &str, expires_at: DateTime<Utc>) -> Result<(), ArgusErr> { todo!() }
+    // `token` adalah hash SHA-256 refresh token, bukan token mentah.
+    async fn store(&self, user_id: i64, family_id: &str, token: &str, expires_at: DateTime<Utc>) -> Result<(), ArgusErr> { todo!() }
+    // Mengembalikan token apa pun statusnya (termasuk yang sudah dicabut).
     async fn find(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr> { todo!() }
-    async fn revoke(&self, token: &str) -> Result<(), ArgusErr> { todo!() }
+    // WAJIB atomik: UPDATE ... SET revoked_at = now() WHERE token = $1 AND revoked_at IS NULL RETURNING ...
+    async fn consume(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr> { todo!() }
+    async fn revoke_family(&self, family_id: &str) -> Result<(), ArgusErr> { todo!() }
+    async fn revoke_all_for_user(&self, user_id: i64) -> Result<(), ArgusErr> { todo!() }
 }
 ```
 
@@ -206,43 +215,51 @@ use std::time::Duration;
 
 let config = AuthConfig {
     jwt: JwtConfig {
-        private_key_pem: std::fs::read_to_string("private.pem").unwrap(),
-        public_key_pem: std::fs::read_to_string("public.pem").unwrap(),
-        access_token_ttl: Duration::from_secs(900),    // 15 minutes
-        refresh_token_ttl: Duration::from_secs(604800), // 7 days
-        audience: "my-app".to_string(), // token dari app lain akan ditolak
+        private_key_pem: std::fs::read_to_string("private.pem")?, // RSA >= 2048 bit
+        public_key_pem: std::fs::read_to_string("public.pem")?,
+        access_token_ttl: Duration::from_secs(900),     // maks. 24 jam
+        refresh_token_ttl: Duration::from_secs(604800), // maks. 90 hari
+        audience: "my-app".into(), // token dari app lain ditolak
+        issuer: "argus".into(),
     },
-    oidc: None, // or Some(OidcConfig::google(client_id, client_secret, redirect_uri))
+    oidc: None, // atau Some(OidcConfig::google(client_id, client_secret, redirect_uri))
+    max_concurrent_password_ops: 4, // batas hash/verify Argon2 paralel
 };
 
-let auth = ArgusAuth::new(config, MyUserRepo { .. }, MyTokenStore { .. }).await?;
+let auth = ArgusAuth::new(config, my_user_repo, my_token_store).await?;
 
-// Register
-auth.register("user@example.com", "password123", "Alice").await?;
-
-// Login — returns TokenPair { access_token, refresh_token, expires_in }
-let tokens = auth.login("user@example.com", "password123").await?;
-
-// Verify access token — returns Claims { sub (user_id), email, iat, exp }
-let claims = auth.verify_token(&tokens.access_token)?;
-
-// Refresh (rotates the refresh token)
-let new_tokens = auth.refresh(&tokens.refresh_token).await?;
-
-// Logout
-auth.logout(&tokens.refresh_token).await?;
+auth.register("user@example.com", "correct-horse-battery", "Alice").await?; // password min. 12
+let tokens = auth.login("user@example.com", "correct-horse-battery").await?;
+let claims = auth.verify_token(&tokens.access_token)?;  // 401 jika tidak valid
+let tokens = auth.refresh(&tokens.refresh_token).await?; // rotasi
+auth.logout(&tokens.refresh_token).await?;               // cabut seluruh sesi (family)
+auth.revoke_all_sessions(user_id).await?;                // cabut semua sesi user
 ```
 
-**Google SSO flow:**
+**Google SSO flow** (state, nonce, dan PKCE S256 ditangani Argus):
 
 ```rust
-// Step 1 — redirect user to Google
-let (url, csrf_state, nonce) = auth.oidc_authorization_url()?;
-// store csrf_state and nonce in session, then redirect to `url`
+// 1. Mulai: simpan `session` di cookie bertanda tangan / session server-side
+let (url, session) = auth.oidc_authorization_url()?;
 
-// Step 2 — handle callback
-let tokens = auth.oidc_callback(&code, &nonce).await?;
+// 2. Callback: `code` dan `state` dari query string
+let tokens = auth.oidc_callback(&code, &state, &session).await?;
 ```
+
+Kebijakan akun SSO:
+- email wajib `email_verified = true` di IdP;
+- identitas disimpan sebagai `(issuer, sub)`; email hanya dipakai untuk menautkan **sekali** ke akun lokal yang emailnya sudah terverifikasi (akun hasil registrasi password tidak pernah ditautkan otomatis);
+- akun baru **tidak** dibuat otomatis secara default. Aktifkan dengan `OidcConfig::google(..).with_allowed_domains(vec!["corp.id".into()]).with_auto_provision(true)` — auto-provisioning mewajibkan daftar domain.
+
+**Keamanan bawaan:**
+- Password 12–1024 byte; Argon2id dijalankan di `spawn_blocking` dengan batas konkurensi; login tidak membocorkan keberadaan/status akun tanpa password yang benar.
+- Email dinormalisasi (trim + lowercase).
+- Refresh token disimpan sebagai hash SHA-256, dikonsumsi atomik, dan **pemakaian ulang token lama mencabut seluruh sesi** (family). Klien yang mengirim refresh ganda paralel akan kehilangan sesinya.
+- `refresh()` menolak user nonaktif dan mencabut semua sesinya.
+- `ArgusAuth::new` menolak audience/issuer kosong, TTL di luar batas, RSA < 2048 bit, dan pasangan key yang tidak cocok.
+- JWT memuat `iss`, `aud`, `jti`. Access token stateless: tetap valid sampai `exp` setelah logout — gunakan TTL pendek atau denylist `jti`.
+- **Rate limiting tidak termasuk** — pasang di layer HTTP konsumen (per IP dan per email).
+- Jangan commit key; `*.pem` sudah ada di `.gitignore`.
 
 If you are using [Iris](https://github.com/saians07/iris) as your database layer, it ships with `IrisUserRepository` and `IrisTokenStore` that implement these traits out of the box.
 
