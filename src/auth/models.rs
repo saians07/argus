@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// User yang sudah terautentikasi — dikembalikan oleh UserRepository.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AuthUser {
     pub id: i64,
     pub email: String,
@@ -26,11 +26,13 @@ pub struct TokenPair {
 }
 
 /// Data refresh token yang tersimpan di TokenStore.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StoredToken {
     pub user_id: i64,
     /// Identitas sesi; semua token hasil rotasi dari satu login memakai family yang sama.
     pub family_id: String,
+    /// Batas umur ABSOLUT sesi (family). Tidak bergeser saat token dirotasi.
+    pub family_expires_at: DateTime<Utc>,
     /// Hash SHA-256 dari refresh token.
     pub token: String,
     pub expires_at: DateTime<Utc>,
@@ -58,7 +60,7 @@ pub struct Claims {
 
 /// State satu alur SSO. Konsumen wajib menyimpannya (cookie/session server-side)
 /// antara `oidc_authorization_url` dan `oidc_callback`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OidcSession {
     pub csrf_state: String,
     pub nonce: String,
@@ -73,4 +75,40 @@ pub(super) struct OidcUser {
     pub email: String,
     pub email_verified: bool,
     pub fullname: String,
+}
+
+// Debug dibuat manual: field sensitif tidak boleh ikut tercetak oleh `{:?}` / `tracing::debug!(?x)`.
+impl std::fmt::Debug for AuthUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthUser")
+            .field("id", &self.id)
+            .field("email", &self.email)
+            .field("is_active", &self.is_active)
+            .field("email_verified", &self.email_verified)
+            .field("password_hash", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for StoredToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredToken")
+            .field("user_id", &self.user_id)
+            .field("family_expires_at", &self.family_expires_at)
+            .field("expires_at", &self.expires_at)
+            .field("revoked", &self.revoked)
+            .field("token", &"<redacted>")
+            .field("family_id", &"<redacted>")
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for OidcSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcSession")
+            .field("csrf_state", &"<redacted>")
+            .field("nonce", &"<redacted>")
+            .field("pkce_verifier", &"<redacted>")
+            .finish()
+    }
 }

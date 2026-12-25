@@ -1,0 +1,24 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --all-features
+      - run: cargo test --release --all-features -- --test-threads=1
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install cargo-audit --locked
+      # Gagal bila ada vulnerability. Advisory yang sudah dinilai tidak terjangkau
+      # (mis. `rsa` Marvin lewat openidconnect, hanya verifikasi) didaftarkan di sini.
+      - run: cargo audit --ignore RUSTSEC-2023-0071

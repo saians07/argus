@@ -12,6 +12,8 @@ use crate::errors::error::ArgusErr;
 pub const MIN_PASSWORD_LEN: usize = 12;
 // Batas atas mencegah DoS lewat input raksasa ke Argon2.
 pub const MAX_PASSWORD_LEN: usize = 1024;
+/// Batas tunggu antrian Argon2; lewat ini request ditolak alih-alih menumpuk tanpa batas.
+const QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Validasi password untuk registrasi: tidak kosong, panjang dalam batas.
 pub fn validate_new(password: &str) -> Result<(), ArgusErr> {
@@ -43,8 +45,13 @@ pub fn verify(password: &str, hash: &str) -> Result<bool, ArgusErr> {
         verify_dummy(password);
         return Ok(false);
     }
-    let parsed = PasswordHash::new(hash)
-        .map_err(|e| ArgusErr::operation_ori(e.to_string()))?;
+    // Hash rusak di storage diperlakukan sebagai gagal login (bukan 501) agar tidak
+    // membedakan akun dan tidak membocorkan detail parser; dicatat tanpa isi hash.
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        tracing::error!("stored password hash is malformed; treating as failed login");
+        verify_dummy(password);
+        return Ok(false);
+    };
     Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed)
         .is_ok())
@@ -87,9 +94,8 @@ pub async fn verify_dummy_async(limit: &Arc<Semaphore>, password: String) {
 }
 
 async fn acquire(limit: &Arc<Semaphore>) -> Result<tokio::sync::OwnedSemaphorePermit, ArgusErr> {
-    limit
-        .clone()
-        .acquire_owned()
+    tokio::time::timeout(QUEUE_TIMEOUT, limit.clone().acquire_owned())
         .await
+        .map_err(|_| ArgusErr::operation_ori("Password worker pool busy"))?
         .map_err(|e| ArgusErr::operation("Password worker pool closed", e))
 }

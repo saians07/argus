@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
-use rand::distributions::Alphanumeric;
+use rand::distr::Alphanumeric;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::{
     config::AuthConfig,
-    jwt::{JwtManager, MAX_REFRESH_TOKEN_TTL},
+    jwt::{JwtManager, MAX_REFRESH_TOKEN_TTL, MAX_SESSION_LIFETIME},
     models::{Claims, OidcSession, OidcUser, TokenPair},
     oidc::OidcClient,
     password,
@@ -48,6 +48,7 @@ pub struct ArgusAuth<U: UserRepository, S: TokenStore> {
     users: U,
     tokens: S,
     refresh_token_ttl: std::time::Duration,
+    session_max_lifetime: std::time::Duration,
     password_limit: Arc<Semaphore>,
 }
 
@@ -60,9 +61,16 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
                 "Refresh token TTL must be > 0 and <= 90 days",
             ));
         }
-        if !(1..=256).contains(&config.max_concurrent_password_ops) {
+        if config.jwt.session_max_lifetime.is_zero()
+            || config.jwt.session_max_lifetime > MAX_SESSION_LIFETIME
+        {
             return Err(ArgusErr::operation_ori(
-                "max_concurrent_password_ops must be within 1..=256",
+                "Session max lifetime must be > 0 and <= 365 days",
+            ));
+        }
+        if !(1..=64).contains(&config.max_concurrent_password_ops) {
+            return Err(ArgusErr::operation_ori(
+                "max_concurrent_password_ops must be within 1..=64",
             ));
         }
 
@@ -97,6 +105,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             users,
             tokens,
             refresh_token_ttl: config.jwt.refresh_token_ttl,
+            session_max_lifetime: config.jwt.session_max_lifetime,
             password_limit: Arc::new(Semaphore::new(config.max_concurrent_password_ops)),
         })
     }
@@ -110,6 +119,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         fullname: &str,
     ) -> Result<(), ArgusErr> {
         let email = normalize_email(email)?;
+        validate_fullname(fullname)?;
         password::validate_new(password)?;
         let hash = password::hash_async(&self.password_limit, password.to_owned()).await?;
         self.users.create(&email, fullname, &hash).await?;
@@ -169,7 +179,9 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             return Err(ArgusErr::UNAUTHENTICATED);
         };
 
-        if stored.expires_at < Utc::now() {
+        // Umur absolut sesi: tidak bergeser oleh rotasi, sehingga token curian tidak bisa hidup selamanya.
+        if stored.expires_at < Utc::now() || stored.family_expires_at < Utc::now() {
+            self.tokens.revoke_family(&stored.family_id).await?;
             return Err(ArgusErr::UNAUTHENTICATED);
         }
 
@@ -183,8 +195,12 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             return Err(ArgusErr::FORBIDDEN);
         }
 
-        self.issue_tokens(user.id, &user.email, Some(&stored.family_id))
-            .await
+        self.issue_tokens(
+            user.id,
+            &user.email,
+            Some((&stored.family_id, stored.family_expires_at)),
+        )
+        .await
     }
 
     /// Akhiri sesi: seluruh refresh token dalam family yang sama dicabut. Idempoten.
@@ -260,13 +276,22 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         {
             u
         } else if let Some(u) = self.users.find_by_email(&email).await? {
-            // Jangan menautkan ke akun yang emailnya belum terbukti dimiliki (pre-hijacking).
-            if !u.email_verified {
+            if !u.is_active {
                 return Err(ArgusErr::FORBIDDEN);
             }
-            self.users
-                .link_identity(u.id, &identity.issuer, &identity.subject)
-                .await?;
+            if u.email_verified {
+                self.users
+                    .link_identity(u.id, &identity.issuer, &identity.subject)
+                    .await?;
+            } else {
+                // Akun lokal ini didaftarkan tanpa bukti kepemilikan email (bisa saja squatter).
+                // Pemilik sah yang terbukti lewat IdP mengambil alih: password lama dihapus dan
+                // semua sesi lama dicabut. Konsumen sebaiknya memberi tahu pemilik email.
+                self.users
+                    .claim_unverified_with_identity(u.id, &identity.issuer, &identity.subject)
+                    .await?;
+                self.tokens.revoke_all_for_user(u.id).await?;
+            }
             u
         } else if policy.auto_provision {
             self.users
@@ -287,20 +312,44 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         &self,
         user_id: i64,
         email: &str,
-        family_id: Option<&str>,
+        family: Option<(&str, DateTime<Utc>)>,
     ) -> Result<TokenPair, ArgusErr> {
+        if user_id <= 0 {
+            return Err(ArgusErr::operation_ori("Invalid user id from repository"));
+        }
         let access_token = self.jwt.sign(user_id, email)?;
 
+        let now = Utc::now();
+        let (family_id, family_expires_at) = match family {
+            Some((id, exp)) => (id.to_owned(), exp),
+            None => (
+                random_string(32),
+                now + Duration::from_std(self.session_max_lifetime)
+                    .map_err(|e| ArgusErr::operation("Invalid session lifetime", e))?,
+            ),
+        };
         let refresh_token = random_string(64);
-        let family_id = family_id.map(str::to_owned).unwrap_or_else(|| random_string(32));
-
-        let expires_at = Utc::now()
+        let expires_at = (now
             + Duration::from_std(self.refresh_token_ttl)
-                .map_err(|e| ArgusErr::operation("Invalid refresh token TTL", e))?;
+                .map_err(|e| ArgusErr::operation("Invalid refresh token TTL", e))?)
+        .min(family_expires_at);
 
         self.tokens
-            .store(user_id, &family_id, &hash_refresh_token(&refresh_token), expires_at)
+            .store(
+                user_id,
+                &family_id,
+                family_expires_at,
+                &hash_refresh_token(&refresh_token),
+                expires_at,
+            )
             .await?;
+
+        // logout/revoke yang berjalan bersamaan dengan penerbitan ini tidak boleh kalah:
+        // pengecekan SETELAH store menutup celah antara consume() dan store().
+        if self.tokens.is_family_revoked(&family_id).await? {
+            self.tokens.revoke_family(&family_id).await?;
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
 
         Ok(TokenPair {
             access_token,
@@ -311,7 +360,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
 }
 
 fn random_string(len: usize) -> String {
-    rand::thread_rng()
+    rand::rng()
         .sample_iter(&Alphanumeric)
         .take(len)
         .map(char::from)
@@ -325,13 +374,27 @@ fn hash_refresh_token(token: &str) -> String {
         .collect()
 }
 
-/// Trim + lowercase, dan pastikan bentuknya `local@domain`.
+/// Trim + lowercase, lalu pastikan bentuknya `local@domain.tld` tanpa spasi/karakter kontrol.
 fn normalize_email(email: &str) -> Result<String, ArgusErr> {
     let e = email.trim().to_lowercase();
-    match e.split_once('@') {
-        Some((l, d)) if !l.is_empty() && !d.is_empty() && !d.contains('@') && e.len() <= 254 => Ok(e),
-        _ => Err(ArgusErr::BADREQUEST),
+    let ok = e.len() <= 254
+        && !e.chars().any(|c| c.is_control() || c.is_whitespace())
+        && matches!(e.split_once('@'), Some((l, d))
+            if !l.is_empty()
+                && l.len() <= 64
+                && !d.contains('@')
+                && d.contains('.')
+                && !d.starts_with('.')
+                && !d.ends_with('.')
+                && !d.contains(".."));
+    if ok { Ok(e) } else { Err(ArgusErr::BADREQUEST) }
+}
+
+fn validate_fullname(name: &str) -> Result<(), ArgusErr> {
+    if name.trim().is_empty() || name.chars().count() > 200 || name.chars().any(|c| c.is_control()) {
+        return Err(ArgusErr::BADREQUEST);
     }
+    Ok(())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -339,8 +402,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod test_support;
+
+#[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
     use std::time::Duration as StdDuration;
 
@@ -348,11 +415,10 @@ mod tests {
 
     use super::*;
     use crate::auth::{
-        config::JwtConfig,
+        config::{JwtConfig, OidcConfig},
         models::{AuthUser, StoredToken},
     };
 
-    // Key dibuat saat test berjalan (sekali per proses), bukan disimpan di repo.
     struct Keys {
         a_priv: String,
         a_pub: String,
@@ -361,30 +427,23 @@ mod tests {
         weak_pub: String,
     }
 
+    // Di-cache di target/argus-test-keys sehingga hanya run pertama yang membuat key.
     fn keys() -> &'static Keys {
-        use rsa::{
-            RsaPrivateKey, RsaPublicKey,
-            pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
-        };
         static KEYS: std::sync::OnceLock<Keys> = std::sync::OnceLock::new();
         KEYS.get_or_init(|| {
-            let gen_pair = |bits: usize| {
-                let private = RsaPrivateKey::new(&mut rand::thread_rng(), bits).unwrap();
-                let public = RsaPublicKey::from(&private);
-                (
-                    private.to_pkcs8_pem(LineEnding::LF).unwrap().to_string(),
-                    public.to_public_key_pem(LineEnding::LF).unwrap(),
-                )
-            };
-            let (a, b, weak) = std::thread::scope(|s| {
-                let a = s.spawn(|| gen_pair(2048));
-                let b = s.spawn(|| gen_pair(2048));
-                let weak = gen_pair(1024);
-                (a.join().unwrap(), b.join().unwrap(), weak)
-            });
-            Keys { a_priv: a.0, a_pub: a.1, b_pub: b.1, weak_priv: weak.0, weak_pub: weak.1 }
+            let mut k = super::test_support::load(&[("rsa2048-1", 2048), ("rsa2048-2", 2048), ("rsa1024-1", 1024)])
+                .into_iter();
+            let (a, b, weak) = (k.next().unwrap(), k.next().unwrap(), k.next().unwrap());
+            Keys {
+                a_priv: a.private_pem,
+                a_pub: a.public_pem,
+                b_pub: b.public_pem,
+                weak_priv: weak.private_pem,
+                weak_pub: weak.public_pem,
+            }
         })
     }
+
     const PW: &str = "correct-horse-battery";
 
     #[derive(Default)]
@@ -427,6 +486,17 @@ mod tests {
             ids.push((iss.into(), sub.into(), user_id));
             Ok(())
         }
+        async fn claim_unverified_with_identity(&self, user_id: i64, iss: &str, sub: &str) -> Result<(), ArgusErr> {
+            let mut users = self.users.lock().unwrap();
+            let u = users.iter_mut().find(|u| u.id == user_id).ok_or(ArgusErr::NOTFOUND)?;
+            if u.email_verified {
+                return Err(ArgusErr::FORBIDDEN);
+            }
+            u.email_verified = true;
+            u.password_hash.clear();
+            self.identities.lock().unwrap().push((iss.into(), sub.into(), user_id));
+            Ok(())
+        }
     }
 
     impl Users {
@@ -449,24 +519,31 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Tokens(Mutex<HashMap<String, StoredToken>>);
+    struct Tokens {
+        tokens: Mutex<HashMap<String, StoredToken>>,
+        tombstones: Mutex<HashSet<String>>,
+    }
 
     #[async_trait::async_trait]
     impl TokenStore for Tokens {
-        async fn store(&self, user_id: i64, family_id: &str, token: &str, expires_at: DateTime<Utc>) -> Result<(), ArgusErr> {
-            self.0.lock().unwrap().insert(
+        async fn store(&self, user_id: i64, family_id: &str, family_expires_at: DateTime<Utc>, token: &str, expires_at: DateTime<Utc>) -> Result<(), ArgusErr> {
+            // jendela race: logout/revoke dapat menyela di antara consume() dan insert ini
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            self.tokens.lock().unwrap().insert(
                 token.into(),
-                StoredToken { user_id, family_id: family_id.into(), token: token.into(), expires_at, revoked: false },
+                StoredToken { user_id, family_id: family_id.into(), family_expires_at, token: token.into(), expires_at, revoked: false },
             );
             Ok(())
         }
         async fn find(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr> {
-            let found = self.0.lock().unwrap().get(token).cloned();
+            let found = self.tokens.lock().unwrap().get(token).cloned();
             tokio::task::yield_now().await;
             Ok(found)
         }
         async fn consume(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr> {
-            let mut m = self.0.lock().unwrap();
+            let mut m = self.tokens.lock().unwrap();
             Ok(match m.get_mut(token) {
                 Some(t) if !t.revoked => {
                     t.revoked = true;
@@ -476,12 +553,19 @@ mod tests {
             })
         }
         async fn revoke_family(&self, family_id: &str) -> Result<(), ArgusErr> {
-            self.0.lock().unwrap().values_mut().filter(|t| t.family_id == family_id).for_each(|t| t.revoked = true);
+            self.tombstones.lock().unwrap().insert(family_id.into());
+            self.tokens.lock().unwrap().values_mut().filter(|t| t.family_id == family_id).for_each(|t| t.revoked = true);
             Ok(())
         }
         async fn revoke_all_for_user(&self, user_id: i64) -> Result<(), ArgusErr> {
-            self.0.lock().unwrap().values_mut().filter(|t| t.user_id == user_id).for_each(|t| t.revoked = true);
+            let fams: Vec<String> = self.tokens.lock().unwrap().values().filter(|t| t.user_id == user_id).map(|t| t.family_id.clone()).collect();
+            for f in fams {
+                self.revoke_family(&f).await?;
+            }
             Ok(())
+        }
+        async fn is_family_revoked(&self, family_id: &str) -> Result<bool, ArgusErr> {
+            Ok(self.tombstones.lock().unwrap().contains(family_id))
         }
     }
 
@@ -492,6 +576,7 @@ mod tests {
                 public_key_pem: pub_pem.into(),
                 access_token_ttl: StdDuration::from_secs(access),
                 refresh_token_ttl: StdDuration::from_secs(3600),
+                session_max_lifetime: StdDuration::from_secs(86400),
                 audience: aud.into(),
                 issuer: "argus-test".into(),
             },
@@ -539,12 +624,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn email_is_normalized() {
+    async fn email_and_fullname_validation() {
         let a = auth().await;
         a.register("  User@X.io ", PW, "A").await.unwrap();
         assert_eq!(code(a.register("user@x.io", PW, "A").await), 400);
         a.login("USER@x.io", PW).await.unwrap();
-        assert_eq!(code(a.register("not-an-email", PW, "A").await), 400);
+        for bad in ["not-an-email", "a@localhost", "a b@x.io", "a@x..io", "a@.x.io", "a\n@x.io", "@x.io", "a@b@x.io"] {
+            assert_eq!(code(a.register(bad, PW, "A").await), 400, "{bad:?}");
+        }
+        assert_eq!(code(a.register("b@x.io", PW, "").await), 400);
+        assert_eq!(code(a.register("b@x.io", PW, &"n".repeat(201)).await), 400);
+        assert_eq!(code(a.register("b@x.io", PW, "Bad\nName").await), 400);
     }
 
     #[tokio::test]
@@ -569,23 +659,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn corrupt_stored_hash_is_a_plain_401() {
+        let a = auth().await;
+        a.users.insert("a@x.io", "A", "this-is-not-a-phc-hash", true).unwrap();
+        assert_eq!(code(a.login("a@x.io", PW).await), 401);
+    }
+
+    #[tokio::test]
     async fn refresh_token_not_stored_in_plaintext() {
         let a = auth().await;
         a.register("a@x.io", PW, "A").await.unwrap();
         let pair = a.login("a@x.io", PW).await.unwrap();
-        let m = a.tokens.0.lock().unwrap();
+        let m = a.tokens.tokens.lock().unwrap();
         assert!(!m.contains_key(&pair.refresh_token));
         assert!(m.contains_key(&hash_refresh_token(&pair.refresh_token)));
     }
 
     #[tokio::test]
-    async fn concurrent_refresh_only_one_succeeds() {
+    async fn concurrent_refresh_never_yields_more_than_one_live_session() {
         let a = auth().await;
         a.register("a@x.io", PW, "A").await.unwrap();
-        let pair = a.login("a@x.io", PW).await.unwrap();
-        let rt = pair.refresh_token;
+        let rt = a.login("a@x.io", PW).await.unwrap().refresh_token;
         let (r1, r2, r3) = tokio::join!(a.refresh(&rt), a.refresh(&rt), a.refresh(&rt));
-        assert_eq!([r1.is_ok(), r2.is_ok(), r3.is_ok()].iter().filter(|x| **x).count(), 1);
+        let ok = [r1.is_ok(), r2.is_ok(), r3.is_ok()].iter().filter(|x| **x).count();
+        let live = a.tokens.tokens.lock().unwrap().values().filter(|t| !t.revoked).count();
+        // pemakaian ganda terdeteksi sebagai reuse -> family dicabut (0 hidup); tidak pernah > 1
+        assert!(ok <= 1 && live <= 1, "ok={ok} live={live}");
     }
 
     #[tokio::test]
@@ -594,9 +693,7 @@ mod tests {
         a.register("a@x.io", PW, "A").await.unwrap();
         let p1 = a.login("a@x.io", PW).await.unwrap();
         let p2 = a.refresh(&p1.refresh_token).await.unwrap();
-        // penyerang memakai token lama yang sudah dirotasi
         assert_eq!(code(a.refresh(&p1.refresh_token).await), 401);
-        // sesi sah (token terbaru) ikut mati
         assert_eq!(code(a.refresh(&p2.refresh_token).await), 401);
     }
 
@@ -612,26 +709,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logout_racing_an_inflight_refresh_cannot_leave_a_live_session() {
+        let a = auth().await;
+        a.register("a@x.io", PW, "A").await.unwrap();
+        let rt = a.login("a@x.io", PW).await.unwrap().refresh_token;
+        let (refreshed, _) = tokio::join!(a.refresh(&rt), a.logout(&rt));
+        // token baru boleh gagal diterbitkan, tetapi tidak boleh ada token aktif tersisa di family itu
+        assert!(refreshed.is_err());
+        assert!(a.tokens.tokens.lock().unwrap().values().all(|t| t.revoked));
+    }
+
+    #[tokio::test]
+    async fn session_lifetime_is_absolute_across_rotation() {
+        let mut c = config(&keys().a_priv, &keys().a_pub, "app-a", 900);
+        c.jwt.session_max_lifetime = StdDuration::from_secs(2);
+        let a = ArgusAuth::new(c, Users::default(), Tokens::default()).await.unwrap();
+        a.register("a@x.io", PW, "A").await.unwrap();
+        let p1 = a.login("a@x.io", PW).await.unwrap();
+        let p2 = a.refresh(&p1.refresh_token).await.unwrap();
+        {
+            let m = a.tokens.tokens.lock().unwrap();
+            let t1 = &m[&hash_refresh_token(&p1.refresh_token)];
+            let t2 = &m[&hash_refresh_token(&p2.refresh_token)];
+            assert_eq!(t1.family_expires_at, t2.family_expires_at, "rotasi tidak boleh menggeser batas absolut");
+            assert!(t2.expires_at <= t2.family_expires_at, "token tidak boleh hidup melebihi sesi");
+        }
+        tokio::time::sleep(StdDuration::from_millis(2200)).await;
+        assert_eq!(code(a.refresh(&p2.refresh_token).await), 401);
+    }
+
+    #[tokio::test]
     async fn rejects_bad_config_at_new() {
+        let k = keys();
         let mk = |c| ArgusAuth::<Users, Tokens>::new(c, Users::default(), Tokens::default());
-        assert!(mk(config(&keys().a_priv, &keys().a_pub, "", 900)).await.is_err());
-        assert!(mk(config(&keys().a_priv, &keys().a_pub, "app", 10 * 365 * 24 * 3600)).await.is_err());
-        assert!(mk(config(&keys().a_priv, &keys().a_pub, "app", 0)).await.is_err());
-        assert!(mk(config(&keys().weak_priv, &keys().weak_pub, "app", 900)).await.is_err());
-        assert!(mk(config(&keys().a_priv, &keys().b_pub, "app", 900)).await.is_err());
-        let mut c = config(&keys().a_priv, &keys().a_pub, "app", 900);
+        assert!(mk(config(&k.a_priv, &k.a_pub, "", 900)).await.is_err());
+        assert!(mk(config(&k.a_priv, &k.a_pub, "app", 10 * 365 * 24 * 3600)).await.is_err());
+        assert!(mk(config(&k.a_priv, &k.a_pub, "app", 2 * 3600)).await.is_err());
+        assert!(mk(config(&k.a_priv, &k.a_pub, "app", 0)).await.is_err());
+        assert!(mk(config(&k.weak_priv, &k.weak_pub, "app", 900)).await.is_err());
+        assert!(mk(config(&k.a_priv, &k.b_pub, "app", 900)).await.is_err());
+        let mut c = config(&k.a_priv, &k.a_pub, "app", 900);
         c.max_concurrent_password_ops = 0;
         assert!(mk(c).await.is_err());
-        assert!(mk(config(&keys().a_priv, &keys().a_pub, "app", 900)).await.is_ok());
+        let mut c = config(&k.a_priv, &k.a_pub, "app", 900);
+        c.max_concurrent_password_ops = 65;
+        assert!(mk(c).await.is_err());
+        let mut c = config(&k.a_priv, &k.a_pub, "app", 900);
+        c.jwt.session_max_lifetime = StdDuration::ZERO;
+        assert!(mk(c).await.is_err());
+        let mut c = config(&k.a_priv, &k.a_pub, "app", 900);
+        c.jwt.session_max_lifetime = StdDuration::from_secs(366 * 86400);
+        assert!(mk(c).await.is_err());
+        assert!(mk(config(&k.a_priv, &k.a_pub, "app", 900)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn oidc_urls_must_be_https_unless_loopback() {
+        let mk = |issuer: &str, redirect: &str| {
+            let mut c = config(&keys().a_priv, &keys().a_pub, "app", 900);
+            let mut o = OidcConfig::google("id".into(), "secret".into(), redirect.into());
+            o.issuer_url = issuer.into();
+            c.oidc = Some(o);
+            ArgusAuth::<Users, Tokens>::new(c, Users::default(), Tokens::default())
+        };
+        // ditolak sebelum ada koneksi jaringan
+        assert!(mk("http://idp.example.com", "https://app.example.com/cb").await.is_err());
+        assert!(mk("https://idp.example.com", "http://app.example.com/cb").await.is_err());
+        assert!(mk("ftp://idp.example.com", "https://app.example.com/cb").await.is_err());
     }
 
     #[tokio::test]
     async fn token_from_other_audience_or_issuer_rejected() {
+        let k = keys();
         let a = auth().await;
-        let b = ArgusAuth::new(config(&keys().a_priv, &keys().a_pub, "app-b", 900), Users::default(), Tokens::default())
+        let b = ArgusAuth::new(config(&k.a_priv, &k.a_pub, "app-b", 900), Users::default(), Tokens::default())
             .await
             .unwrap();
-        let mut c = config(&keys().a_priv, &keys().a_pub, "app-a", 900);
+        let mut c = config(&k.a_priv, &k.a_pub, "app-a", 900);
         c.jwt.issuer = "someone-else".into();
         let c = ArgusAuth::new(c, Users::default(), Tokens::default()).await.unwrap();
         a.register("a@x.io", PW, "A").await.unwrap();
@@ -643,16 +797,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn debug_output_never_contains_secrets() {
+        let a = auth().await;
+        a.register("a@x.io", PW, "A").await.unwrap();
+        let user = a.users.find_by_email("a@x.io").await.unwrap().unwrap();
+        assert!(user.password_hash.starts_with("$argon2"));
+        let dbg = format!("{user:?}");
+        assert!(!dbg.contains(&user.password_hash) && !dbg.contains("$argon2"), "{dbg}");
+
+        let s = OidcSession { csrf_state: "CSRF-SECRET".into(), nonce: "NONCE-SECRET".into(), pkce_verifier: "PKCE-SECRET".into() };
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("SECRET"), "{dbg}");
+
+        let pair = a.login("a@x.io", PW).await.unwrap();
+        let stored = a.tokens.tokens.lock().unwrap()[&hash_refresh_token(&pair.refresh_token)].clone();
+        let dbg = format!("{stored:?}");
+        assert!(!dbg.contains(&stored.token) && !dbg.contains(&stored.family_id), "{dbg}");
+    }
+
+    #[tokio::test]
     async fn sso_rejects_unverified_idp_email() {
         let a = auth_sso(true, &["corp.id"]).await;
         assert_eq!(code(a.sso_login(idp("boss@corp.id", false, "s1")).await), 403);
     }
 
     #[tokio::test]
-    async fn sso_does_not_link_to_unverified_local_account() {
-        let a = auth_sso(true, &["corp.id"]).await;
-        a.register("victim@corp.id", PW, "Attacker").await.unwrap();
-        assert_eq!(code(a.sso_login(idp("victim@corp.id", true, "victim-sub")).await), 403);
+    async fn sso_owner_reclaims_squatted_account_and_squatter_is_locked_out() {
+        let a = auth_sso(false, &[]).await;
+        a.register("victim@corp.id", "attacker-pw-123", "Squatter").await.unwrap();
+        let attacker = a.login("victim@corp.id", "attacker-pw-123").await.unwrap();
+
+        // pemilik email sungguhan (terbukti oleh IdP) mengambil alih
+        let owner = a.sso_login(idp("victim@corp.id", true, "victim-sub")).await.unwrap();
+        assert!(a.verify_token(&owner.access_token).is_ok());
+
+        assert_eq!(code(a.login("victim@corp.id", "attacker-pw-123").await), 401, "password squatter harus mati");
+        assert_eq!(code(a.refresh(&attacker.refresh_token).await), 401, "sesi squatter harus dicabut");
+        let u = a.users.find_by_email("victim@corp.id").await.unwrap().unwrap();
+        assert!(u.email_verified && u.password_hash.is_empty());
+        // login SSO berikutnya lewat identitas (iss, sub)
+        assert!(a.sso_login(idp("victim@corp.id", true, "victim-sub")).await.is_ok());
+        // IdP lain / sub lain tidak bisa mengklaim lagi akun yang sudah terverifikasi
+        assert!(a.sso_login(idp("victim@corp.id", true, "someone-else")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn sso_inactive_unverified_account_is_not_reclaimed() {
+        let a = auth_sso(false, &[]).await;
+        a.register("v@corp.id", PW, "V").await.unwrap();
+        a.users.users.lock().unwrap()[0].is_active = false;
+        assert_eq!(code(a.sso_login(idp("v@corp.id", true, "s")).await), 403);
         assert!(a.users.identities.lock().unwrap().is_empty());
     }
 
@@ -661,9 +855,7 @@ mod tests {
         let a = auth_sso(false, &[]).await;
         a.users.insert("dev@corp.id", "Dev", "", true).unwrap();
         a.sso_login(idp("dev@corp.id", true, "s1")).await.unwrap();
-        // email berubah di IdP, identitas (iss, sub) tetap dikenali
         assert!(a.sso_login(idp("dev@corp.id", true, "s1")).await.is_ok());
-        // sub lain dengan email sama tidak bisa mengambil alih akun yang sudah tertaut
         assert!(a.sso_login(idp("dev@corp.id", true, "s2")).await.is_err());
     }
 
@@ -687,9 +879,8 @@ mod tests {
 
     #[tokio::test]
     async fn auto_provision_requires_domain_list() {
-        use crate::auth::config::OidcConfig;
         let mut c = config(&keys().a_priv, &keys().a_pub, "app", 900);
-        c.oidc = Some(OidcConfig::google("id".into(), "secret".into(), "https://x/cb".into()).with_auto_provision(true));
+        c.oidc = Some(OidcConfig::google("id".into(), "secret".into(), "https://x.example/cb".into()).with_auto_provision(true));
         assert!(ArgusAuth::<Users, Tokens>::new(c, Users::default(), Tokens::default()).await.is_err());
     }
 }

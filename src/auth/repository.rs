@@ -66,4 +66,16 @@ pub trait UserRepository: Send + Sync {
         issuer: &str,
         subject: &str,
     ) -> Result<(), ArgusErr>;
+
+    /// Ambil alih akun lokal yang emailnya BELUM terverifikasi, setelah pemiliknya terbukti
+    /// lewat IdP (email_verified). Dalam SATU transaksi dan hanya jika akun masih belum
+    /// terverifikasi: kosongkan `password_hash` (password lama tidak berlaku lagi), set
+    /// `email_verified = true`, dan tautkan identitas `(issuer, subject)`.
+    /// Wajib mengembalikan error jika akun sudah terverifikasi (mencegah takeover akun sah).
+    async fn claim_unverified_with_identity(
+        &self,
+        user_id: i64,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(), ArgusErr>;
 }

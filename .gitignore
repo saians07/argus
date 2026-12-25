@@ -4,3 +4,5 @@ target
 *.pem
 *.key
 .env
+.env.*
+!.env.sample

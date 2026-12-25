@@ -18,6 +18,9 @@ pub struct JwtConfig {
     pub access_token_ttl: Duration,
     /// Masa berlaku refresh token. Rekomendasi: 7 hari.
     pub refresh_token_ttl: Duration,
+    /// Umur ABSOLUT satu sesi sejak login; tidak ikut bergeser saat refresh token dirotasi.
+    /// Setelah ini user harus login ulang. Rekomendasi: 30 hari. Maks. 365 hari.
+    pub session_max_lifetime: Duration,
     /// Identifier aplikasi — ditanam di klaim `aud` JWT dan divalidasi saat verify.
     /// Contoh: "app-a", "garuda", "swan". Token dari app lain akan ditolak.
     pub audience: String,
@@ -37,6 +40,9 @@ pub struct OidcConfig {
     pub allowed_domains: Vec<String>,
     /// Buat akun otomatis untuk identitas SSO baru. Default `false`.
     pub auto_provision: bool,
+    /// Jeda minimum antar refresh JWKS yang dipicu kegagalan verifikasi (rotasi key IdP).
+    /// Mencegah penyerang memaksa fetch berulang dengan `kid` palsu. Default 60 detik.
+    pub jwks_refresh_cooldown: Duration,
 }
 
 impl OidcConfig {
@@ -48,7 +54,13 @@ impl OidcConfig {
             issuer_url: "https://accounts.google.com".into(),
             allowed_domains: Vec::new(),
             auto_provision: false,
+            jwks_refresh_cooldown: Duration::from_secs(60),
         }
+    }
+
+    pub fn with_jwks_refresh_cooldown(mut self, cooldown: Duration) -> Self {
+        self.jwks_refresh_cooldown = cooldown;
+        self
     }
 
     pub fn with_allowed_domains(mut self, domains: Vec<String>) -> Self {

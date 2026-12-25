@@ -8,13 +8,25 @@ use crate::errors::error::ArgusErr;
 /// Nilai `token` yang diterima trait ini adalah hash SHA-256 (hex) dari refresh
 /// token, bukan token mentah — storage tidak pernah melihat bearer token asli.
 ///
+/// # Kontrak
+/// - **Family** = satu sesi login. Dibuat oleh `store()` pertama dan membawa batas umur
+///   absolut `family_expires_at` yang tidak berubah selama rotasi.
+/// - **Pencabutan family harus persisten** (tombstone), bukan sekadar menandai token yang ada:
+///   `is_family_revoked` harus tetap `true` setelah `revoke_family`/`revoke_all_for_user`.
+///   Argus memeriksanya SESUDAH `store()` untuk menutup race antara logout dan refresh.
+/// - **Retensi**: baris token dan family yang sudah dicabut/dipakai WAJIB disimpan minimal
+///   sampai `family_expires_at`; deteksi reuse bergantung padanya. Purge hanya untuk family
+///   yang `family_expires_at`-nya sudah lewat.
+///
 /// Implementasikan menggunakan Iris atau storage lain sesuai kebutuhan.
 #[async_trait::async_trait]
 pub trait TokenStore: Send + Sync {
+    /// Simpan token. Membuat family (dengan `family_expires_at`) bila belum ada.
     async fn store(
         &self,
         user_id: i64,
         family_id: &str,
+        family_expires_at: DateTime<Utc>,
         token: &str,
         expires_at: DateTime<Utc>,
     ) -> Result<(), ArgusErr>;
@@ -28,9 +40,12 @@ pub trait TokenStore: Send + Sync {
     /// boleh mendapat `Some`. `refresh()` mengandalkan ini untuk mencegah double-spend.
     async fn consume(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr>;
 
-    /// Cabut seluruh token dalam satu family (satu sesi login).
+    /// Cabut seluruh token dalam satu family dan catat tombstone family.
     async fn revoke_family(&self, family_id: &str) -> Result<(), ArgusErr>;
 
-    /// Cabut seluruh token milik user (semua sesi), mis. saat user dinonaktifkan.
+    /// Cabut seluruh family milik user (semua sesi), beserta tombstone-nya.
     async fn revoke_all_for_user(&self, user_id: i64) -> Result<(), ArgusErr>;
+
+    /// True jika family sudah dicabut. Family yang tidak dikenal dianggap belum dicabut.
+    async fn is_family_revoked(&self, family_id: &str) -> Result<bool, ArgusErr>;
 }

@@ -28,7 +28,6 @@ type Client = CoreClient<
 >;
 
 const METADATA_MAX_AGE: Duration = Duration::from_secs(60 * 60);
-const FORCED_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct State {
@@ -42,6 +41,7 @@ pub(super) struct OidcClient {
     client_id: ClientId,
     client_secret: ClientSecret,
     redirect: RedirectUrl,
+    refresh_cooldown: Duration,
     state: RwLock<State>,
 }
 
@@ -51,6 +51,8 @@ impl OidcClient {
             .map_err(|_| ArgusErr::operation_ori("Invalid OIDC issuer URL"))?;
         let redirect = RedirectUrl::new(config.redirect_uri.clone())
             .map_err(|_| ArgusErr::operation_ori("Invalid OIDC redirect URI"))?;
+        require_https_or_loopback(issuer.url(), "OIDC issuer URL")?;
+        require_https_or_loopback(redirect.url(), "OIDC redirect URI")?;
 
         // Redirect dimatikan untuk mencegah SSRF; timeout mencegah IdP macet menahan request.
         let http = reqwest::ClientBuilder::new()
@@ -70,6 +72,7 @@ impl OidcClient {
             client_id,
             client_secret,
             redirect,
+            refresh_cooldown: config.jwks_refresh_cooldown,
             state: RwLock::new(State {
                 client,
                 fetched_at: Instant::now(),
@@ -100,13 +103,13 @@ impl OidcClient {
         self.state.read().unwrap_or_else(|e| e.into_inner()).client.clone()
     }
 
-    /// Ambil ulang metadata + JWKS. Dengan `force`, hanya jika refresh terakhir > 60 detik lalu.
+    /// Ambil ulang metadata + JWKS. Dengan `force`, hanya jika refresh terakhir lebih lama dari `refresh_cooldown`.
     async fn refresh(&self, force: bool) -> Result<bool, ArgusErr> {
         {
             let st = self.state.read().unwrap_or_else(|e| e.into_inner());
             let age = st.fetched_at.elapsed();
             let needed = if force {
-                age >= FORCED_REFRESH_MIN_INTERVAL
+                age >= self.refresh_cooldown
             } else {
                 age >= METADATA_MAX_AGE
             };
@@ -196,6 +199,22 @@ impl OidcClient {
             }
             Err(_) => Err(ArgusErr::UNAUTHENTICATED),
         }
+    }
+}
+
+/// Metadata/JWKS lewat HTTP polos bisa di-MITM (ID token palsu); HTTP hanya untuk loopback.
+fn require_https_or_loopback(url: &openidconnect::url::Url, what: &str) -> Result<(), ArgusErr> {
+    use openidconnect::url::Host;
+    let loopback = match url.host() {
+        Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        _ => Err(ArgusErr::operation_ori(format!("{what} must use https (http only for loopback)"))),
     }
 }
 

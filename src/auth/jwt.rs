@@ -1,13 +1,14 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use rand::{Rng, distributions::Alphanumeric};
+use rand::{Rng, distr::Alphanumeric};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 
 use super::models::Claims;
 use crate::errors::error::ArgusErr;
 
-pub(super) const MAX_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const MAX_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(60 * 60);
+pub(super) const MAX_SESSION_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 pub(super) const MAX_REFRESH_TOKEN_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 pub(super) struct JwtManager {
@@ -39,7 +40,7 @@ impl JwtManager {
         }
         if access_token_ttl.is_zero() || access_token_ttl > MAX_ACCESS_TOKEN_TTL {
             return Err(ArgusErr::operation_ori(
-                "Access token TTL must be > 0 and <= 24 hours",
+                "Access token TTL must be > 0 and <= 1 hour",
             ));
         }
 
@@ -68,7 +69,7 @@ impl JwtManager {
             sub: user_id,
             email: email.to_owned(),
             iss: self.issuer.clone(),
-            jti: rand::thread_rng()
+            jti: rand::rng()
                 .sample_iter(&Alphanumeric)
                 .take(24)
                 .map(char::from)
@@ -84,6 +85,9 @@ impl JwtManager {
     pub fn verify(&self, token: &str) -> Result<Claims, ArgusErr> {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.leeway = 30;
+        validation.set_required_spec_claims(&["exp", "aud", "iss"]);
         validation.set_audience(&[&self.audience]);
         validation.set_issuer(&[&self.issuer]);
         decode::<Claims>(token, &self.decoding_key, &validation)
