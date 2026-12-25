@@ -31,13 +31,18 @@ pub trait TokenStore: Send + Sync {
         expires_at: DateTime<Utc>,
     ) -> Result<(), ArgusErr>;
 
-    /// Cari token apa pun statusnya (aktif maupun sudah dipakai/dicabut).
+    /// Cari token apa pun statusnya (aktif maupun sudah dipakai/dicabut). `revoked` wajib bernilai
+    /// true juga bila family-nya sudah dicabut.
     async fn find(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr>;
 
     /// ATOMIK: tandai token terpakai dan kembalikan datanya hanya jika token ada dan
     /// belum dicabut (mis. `UPDATE ... SET revoked_at = now() WHERE token = $1 AND
     /// revoked_at IS NULL RETURNING ...`). Dari N panggilan paralel, tepat satu yang
     /// boleh mendapat `Some`. `refresh()` mengandalkan ini untuk mencegah double-spend.
+    ///
+    /// Wajib menolak (`None`) token milik family yang sudah dicabut, DALAM statement yang sama
+    /// (mis. `AND family_id IN (SELECT id FROM families WHERE revoked_at IS NULL)`). Tanpa ini,
+    /// token yang tersimpan tepat saat pencabutan berjalan tetap bisa dipakai setelah pencabutan commit.
     async fn consume(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr>;
 
     /// Cabut seluruh token dalam satu family dan catat tombstone family.

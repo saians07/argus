@@ -21,15 +21,15 @@ jsonwebtoken = { version = "10.3", optional = true, default-features = false, fe
 openidconnect = { version = "4.1", optional = true, default-features = false, features = ["reqwest", "rustls-tls"] }
 rand = { version = "0.9", optional = true }
 sha2 = { version = "0.10", optional = true }
+serde_json = { version = "1", optional = true }
+base64 = { version = "0.22", optional = true }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
 
 [features]
 log = ["dep:tracing-subscriber"]
 scheduler = ["dep:apalis", "dep:apalis-cron", "dep:cron"]
-auth = ["dep:argon2", "dep:jsonwebtoken", "dep:openidconnect", "dep:rand", "dep:sha2", "dep:tokio"]
+auth = ["dep:argon2", "dep:jsonwebtoken", "dep:openidconnect", "dep:rand", "dep:sha2", "dep:tokio", "dep:serde_json", "dep:base64"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full"] }
-serde_json = "1"
-base64 = "0.22"
 rsa = { version = "0.9", features = ["pem"] }

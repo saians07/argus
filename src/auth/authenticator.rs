@@ -8,8 +8,8 @@ use tokio::sync::Semaphore;
 
 use super::{
     config::AuthConfig,
-    jwt::{JwtManager, MAX_REFRESH_TOKEN_TTL, MAX_SESSION_LIFETIME},
-    models::{Claims, OidcSession, OidcUser, TokenPair},
+    jwt::{JwtManager, MAX_EMAIL_VERIFICATION_TTL, MAX_REFRESH_TOKEN_TTL, MAX_SESSION_LIFETIME},
+    models::{Claims, OidcSession, OidcUser, Registration, TokenPair},
     oidc::OidcClient,
     password,
     repository::UserRepository,
@@ -20,6 +20,7 @@ use crate::errors::error::ArgusErr;
 struct OidcPolicy {
     allowed_domains: Vec<String>,
     auto_provision: bool,
+    require_hosted_domain: bool,
 }
 
 /// Fasad utama autentikasi Argus.
@@ -49,6 +50,8 @@ pub struct ArgusAuth<U: UserRepository, S: TokenStore> {
     tokens: S,
     refresh_token_ttl: std::time::Duration,
     session_max_lifetime: std::time::Duration,
+    require_verified_email: bool,
+    email_verification_ttl: std::time::Duration,
     password_limit: Arc<Semaphore>,
 }
 
@@ -66,6 +69,11 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         {
             return Err(ArgusErr::operation_ori(
                 "Session max lifetime must be > 0 and <= 365 days",
+            ));
+        }
+        if config.email_verification_ttl.is_zero() || config.email_verification_ttl > MAX_EMAIL_VERIFICATION_TTL {
+            return Err(ArgusErr::operation_ori(
+                "Email verification TTL must be > 0 and <= 7 days",
             ));
         }
         if !(1..=64).contains(&config.max_concurrent_password_ops) {
@@ -92,6 +100,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
                 let policy = OidcPolicy {
                     allowed_domains: c.allowed_domains.iter().map(|d| d.trim().to_lowercase()).collect(),
                     auto_provision: c.auto_provision,
+                    require_hosted_domain: c.require_hosted_domain,
                 };
                 (Some(OidcClient::new(c).await?), Some(policy))
             }
@@ -106,24 +115,80 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             tokens,
             refresh_token_ttl: config.jwt.refresh_token_ttl,
             session_max_lifetime: config.jwt.session_max_lifetime,
+            require_verified_email: config.require_verified_email,
+            email_verification_ttl: config.email_verification_ttl,
             password_limit: Arc::new(Semaphore::new(config.max_concurrent_password_ops)),
         })
     }
 
     /// Daftarkan user baru dengan email dan password (min. 12 karakter).
     /// Email dinormalisasi (trim + lowercase) dan berstatus belum terverifikasi.
+    ///
+    /// Email yang sudah terdaftar BUKAN error: hasilnya `Registration::AlreadyRegistered`, dan
+    /// waktu prosesnya sama dengan pendaftaran baru. Konsumen harus memberi respons HTTP yang
+    /// identik untuk kedua hasil dan membedakannya hanya lewat email yang dikirim.
     pub async fn register(
         &self,
         email: &str,
         password: &str,
         fullname: &str,
-    ) -> Result<(), ArgusErr> {
+    ) -> Result<Registration, ArgusErr> {
         let email = normalize_email(email)?;
         validate_fullname(fullname)?;
         password::validate_new(password)?;
+        // Selalu hash lebih dulu agar waktu respons tidak membocorkan apakah email sudah ada.
         let hash = password::hash_async(&self.password_limit, password.to_owned()).await?;
-        self.users.create(&email, fullname, &hash).await?;
-        Ok(())
+
+        if self.users.find_by_email(&email).await?.is_some() {
+            return Ok(Registration::AlreadyRegistered { email });
+        }
+        let user = match self.users.create(&email, fullname, &hash).await {
+            Ok(u) => u,
+            // balapan dengan pendaftar lain: kalah di UNIQUE(email) berarti email sudah ada
+            Err(e) => {
+                return if self.users.find_by_email(&email).await?.is_some() {
+                    Ok(Registration::AlreadyRegistered { email })
+                } else {
+                    Err(e)
+                };
+            }
+        };
+        let verification_token = self
+            .jwt
+            .sign_email_verification(user.id, &user.email, self.email_verification_ttl)?;
+        Ok(Registration::Created { email, verification_token })
+    }
+
+    /// Buat token verifikasi baru (kirim ulang). Mengembalikan `Some` hanya untuk akun aktif yang
+    /// emailnya belum terverifikasi; `None` untuk selainnya. Respons HTTP harus tetap generik.
+    pub async fn request_email_verification(&self, email: &str) -> Result<Option<String>, ArgusErr> {
+        let email = normalize_email(email)?;
+        match self.users.find_by_email(&email).await? {
+            Some(u) if u.is_active && !u.email_verified => Ok(Some(
+                self.jwt
+                    .sign_email_verification(u.id, &u.email, self.email_verification_ttl)?,
+            )),
+            _ => Ok(None),
+        }
+    }
+
+    /// Konfirmasi kepemilikan email dari token yang dikirim lewat `register` /
+    /// `request_email_verification`. Idempoten. 401 bila token tidak valid, kedaluwarsa, atau
+    /// email akun sudah berubah sejak token diterbitkan.
+    pub async fn verify_email(&self, token: &str) -> Result<(), ArgusErr> {
+        let (user_id, email) = self.jwt.verify_email_verification(token)?;
+        let user = self
+            .users
+            .find_by_id(user_id)
+            .await?
+            .ok_or(ArgusErr::UNAUTHENTICATED)?;
+        if user.email != email {
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
+        if user.email_verified {
+            return Ok(());
+        }
+        self.users.mark_email_verified(user_id).await
     }
 
     /// Login dengan email dan password. Mengembalikan TokenPair.
@@ -147,7 +212,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
 
-        if !user.is_active {
+        if !user.is_active || (self.require_verified_email && !user.email_verified) {
             return Err(ArgusErr::FORBIDDEN);
         }
 
@@ -174,12 +239,21 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             if let Some(old) = self.tokens.find(&hashed).await?
                 && old.revoked
             {
+                // Pemakaian ulang token yang sudah dirotasi = indikasi pencurian. Dicatat tanpa
+                // rahasia apa pun (hanya id user) agar bisa dipantau/alert.
+                tracing::warn!(user_id = old.user_id, "refresh token reuse detected; revoking session family");
                 self.tokens.revoke_family(&old.family_id).await?;
             }
             return Err(ArgusErr::UNAUTHENTICATED);
         };
 
         // Umur absolut sesi: tidak bergeser oleh rotasi, sehingga token curian tidak bisa hidup selamanya.
+        // Pertahanan berlapis: pencabutan yang commit sesudah token ini diterbitkan/disimpan tetap
+        // menang, walau implementasi `consume` tidak mengecek family (race logout vs refresh).
+        if self.tokens.is_family_revoked(&stored.family_id).await? {
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
+
         if stored.expires_at < Utc::now() || stored.family_expires_at < Utc::now() {
             self.tokens.revoke_family(&stored.family_id).await?;
             return Err(ArgusErr::UNAUTHENTICATED);
@@ -190,7 +264,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             return Err(ArgusErr::UNAUTHENTICATED);
         };
 
-        if !user.is_active {
+        if !user.is_active || (self.require_verified_email && !user.email_verified) {
             self.tokens.revoke_all_for_user(user.id).await?;
             return Err(ArgusErr::FORBIDDEN);
         }
@@ -262,6 +336,13 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             return Err(ArgusErr::FORBIDDEN);
         }
         let email = normalize_email(&identity.email)?;
+        if policy.require_hosted_domain && !policy.allowed_domains.is_empty() {
+            // Akun Google pribadi bisa ber-email @domain-anda; hanya Workspace yang punya `hd`.
+            match identity.hosted_domain.as_deref() {
+                Some(hd) if policy.allowed_domains.iter().any(|d| d == hd) => {}
+                _ => return Err(ArgusErr::FORBIDDEN),
+            }
+        }
         if !policy.allowed_domains.is_empty() {
             let domain = email.rsplit('@').next().unwrap_or_default();
             if !policy.allowed_domains.iter().any(|d| d == domain) {
@@ -280,9 +361,12 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
                 return Err(ArgusErr::FORBIDDEN);
             }
             if u.email_verified {
+                // link_identity juga mengosongkan password (akun jadi SSO-only), jadi sesi lama
+                // yang dibuat dengan password itu harus ikut dicabut.
                 self.users
                     .link_identity(u.id, &identity.issuer, &identity.subject)
                     .await?;
+                self.tokens.revoke_all_for_user(u.id).await?;
             } else {
                 // Akun lokal ini didaftarkan tanpa bukti kepemilikan email (bisa saja squatter).
                 // Pemilik sah yang terbukti lewat IdP mengambil alih: password lama dihapus dan
@@ -484,6 +568,15 @@ mod tests {
                 return Err(ArgusErr::BADREQUEST);
             }
             ids.push((iss.into(), sub.into(), user_id));
+            // kontrak: link_identity juga mengosongkan password (SSO-only)
+            if let Some(u) = self.users.lock().unwrap().iter_mut().find(|u| u.id == user_id) {
+                u.password_hash.clear();
+            }
+            Ok(())
+        }
+        async fn mark_email_verified(&self, user_id: i64) -> Result<(), ArgusErr> {
+            let mut users = self.users.lock().unwrap();
+            users.iter_mut().find(|u| u.id == user_id).ok_or(ArgusErr::NOTFOUND)?.email_verified = true;
             Ok(())
         }
         async fn claim_unverified_with_identity(&self, user_id: i64, iss: &str, sub: &str) -> Result<(), ArgusErr> {
@@ -522,6 +615,8 @@ mod tests {
     struct Tokens {
         tokens: Mutex<HashMap<String, StoredToken>>,
         tombstones: Mutex<HashSet<String>>,
+        /// false = meniru store yang `consume`-nya tidak mengecek family (kontrak dilanggar)
+        lax_consume: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait::async_trait]
@@ -545,7 +640,11 @@ mod tests {
         async fn consume(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr> {
             let mut m = self.tokens.lock().unwrap();
             Ok(match m.get_mut(token) {
-                Some(t) if !t.revoked => {
+                Some(t)
+                    if !t.revoked
+                        && (self.lax_consume.load(std::sync::atomic::Ordering::SeqCst)
+                            || !self.tombstones.lock().unwrap().contains(&t.family_id)) =>
+                {
                     t.revoked = true;
                     Some(t.clone())
                 }
@@ -582,6 +681,21 @@ mod tests {
             },
             oidc: None,
             max_concurrent_password_ops: 4,
+            require_verified_email: false,
+            email_verification_ttl: StdDuration::from_secs(86400),
+        }
+    }
+
+    async fn auth_verified() -> ArgusAuth<Users, Tokens> {
+        let mut c = config(&keys().a_priv, &keys().a_pub, "app-a", 900);
+        c.require_verified_email = true;
+        ArgusAuth::new(c, Users::default(), Tokens::default()).await.unwrap()
+    }
+
+    fn token_of(r: Registration) -> String {
+        match r {
+            Registration::Created { verification_token, .. } => verification_token,
+            other => panic!("diharapkan Created, dapat {other:?}"),
         }
     }
 
@@ -596,6 +710,7 @@ mod tests {
         a.oidc_policy = Some(OidcPolicy {
             allowed_domains: domains.iter().map(|d| d.to_string()).collect(),
             auto_provision,
+            require_hosted_domain: false,
         });
         a
     }
@@ -607,6 +722,7 @@ mod tests {
             email: email.into(),
             email_verified: verified,
             fullname: "Name".into(),
+            hosted_domain: None,
         }
     }
 
@@ -627,7 +743,7 @@ mod tests {
     async fn email_and_fullname_validation() {
         let a = auth().await;
         a.register("  User@X.io ", PW, "A").await.unwrap();
-        assert_eq!(code(a.register("user@x.io", PW, "A").await), 400);
+        assert!(matches!(a.register("user@x.io", PW, "A").await, Ok(Registration::AlreadyRegistered { .. })));
         a.login("USER@x.io", PW).await.unwrap();
         for bad in ["not-an-email", "a@localhost", "a b@x.io", "a@x..io", "a@.x.io", "a\n@x.io", "@x.io", "a@b@x.io"] {
             assert_eq!(code(a.register(bad, PW, "A").await), 400, "{bad:?}");
@@ -760,6 +876,12 @@ mod tests {
         let mut c = config(&k.a_priv, &k.a_pub, "app", 900);
         c.jwt.session_max_lifetime = StdDuration::from_secs(366 * 86400);
         assert!(mk(c).await.is_err());
+        let mut c = config(&k.a_priv, &k.a_pub, "app", 900);
+        c.email_verification_ttl = StdDuration::ZERO;
+        assert!(mk(c).await.is_err());
+        let mut c = config(&k.a_priv, &k.a_pub, "app", 900);
+        c.email_verification_ttl = StdDuration::from_secs(8 * 86400);
+        assert!(mk(c).await.is_err());
         assert!(mk(config(&k.a_priv, &k.a_pub, "app", 900)).await.is_ok());
     }
 
@@ -882,5 +1004,131 @@ mod tests {
         let mut c = config(&keys().a_priv, &keys().a_pub, "app", 900);
         c.oidc = Some(OidcConfig::google("id".into(), "secret".into(), "https://x.example/cb".into()).with_auto_provision(true));
         assert!(ArgusAuth::<Users, Tokens>::new(c, Users::default(), Tokens::default()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn duplicate_register_is_not_an_error_and_creates_nothing() {
+        let a = auth().await;
+        assert!(matches!(a.register("a@x.io", PW, "A").await, Ok(Registration::Created { .. })));
+        assert!(matches!(a.register("a@x.io", PW, "B").await, Ok(Registration::AlreadyRegistered { .. })));
+        assert!(matches!(a.register(" A@X.io ", PW, "B").await, Ok(Registration::AlreadyRegistered { .. })));
+        assert_eq!(a.users.users.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unverified_email_cannot_log_in_until_verified() {
+        let a = auth_verified().await;
+        let token = token_of(a.register("a@x.io", PW, "A").await.unwrap());
+        assert_eq!(code(a.login("a@x.io", PW).await), 403);
+        assert_eq!(code(a.login("a@x.io", "wrong-password").await), 401, "tanpa password benar status tidak terungkap");
+        a.verify_email(&token).await.unwrap();
+        a.verify_email(&token).await.unwrap(); // idempoten
+        assert!(a.login("a@x.io", PW).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn verification_and_access_tokens_are_not_interchangeable() {
+        let a = auth().await;
+        let vt = token_of(a.register("a@x.io", PW, "A").await.unwrap());
+        assert_eq!(code(a.verify_token(&vt)), 401, "token verifikasi bukan access token");
+        let access = a.login("a@x.io", PW).await.unwrap().access_token;
+        assert_eq!(code(a.verify_email(&access).await), 401, "access token bukan token verifikasi");
+        assert_eq!(code(a.verify_email("garbage").await), 401);
+    }
+
+    #[tokio::test]
+    async fn expired_or_stale_verification_token_is_rejected() {
+        let mut c = config(&keys().a_priv, &keys().a_pub, "app-a", 900);
+        c.email_verification_ttl = StdDuration::from_secs(1);
+        let a = ArgusAuth::new(c, Users::default(), Tokens::default()).await.unwrap();
+        let token = token_of(a.register("a@x.io", PW, "A").await.unwrap());
+        tokio::time::sleep(StdDuration::from_millis(2200)).await; // exp dibandingkan dalam detik bulat
+        assert_eq!(code(a.verify_email(&token).await), 401, "kedaluwarsa tanpa leeway");
+
+        let fresh = a.request_email_verification("a@x.io").await.unwrap().unwrap();
+        a.users.users.lock().unwrap()[0].email = "changed@x.io".into();
+        assert_eq!(code(a.verify_email(&fresh).await), 401, "email berubah sejak token diterbitkan");
+    }
+
+    #[tokio::test]
+    async fn request_email_verification_only_for_unverified_active_accounts() {
+        let a = auth().await;
+        assert!(a.request_email_verification("nobody@x.io").await.unwrap().is_none());
+        a.register("a@x.io", PW, "A").await.unwrap();
+        assert!(a.request_email_verification("a@x.io").await.unwrap().is_some());
+        a.users.users.lock().unwrap()[0].is_active = false;
+        assert!(a.request_email_verification("a@x.io").await.unwrap().is_none());
+        a.users.users.lock().unwrap()[0].is_active = true;
+        a.users.users.lock().unwrap()[0].email_verified = true;
+        assert!(a.request_email_verification("a@x.io").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn refresh_requires_verified_email_when_enforced() {
+        let a = auth_verified().await;
+        let t = token_of(a.register("a@x.io", PW, "A").await.unwrap());
+        a.verify_email(&t).await.unwrap();
+        let pair = a.login("a@x.io", PW).await.unwrap();
+        a.users.users.lock().unwrap()[0].email_verified = false;
+        assert_eq!(code(a.refresh(&pair.refresh_token).await), 403);
+    }
+
+    #[tokio::test]
+    async fn squatter_is_harmless_when_verification_is_required() {
+        let mut a = auth_verified().await;
+        a.oidc_policy = Some(OidcPolicy { allowed_domains: vec![], auto_provision: false, require_hosted_domain: false });
+        // penyerang mendaftar dengan email korban: tidak bisa login karena tidak bisa memverifikasi
+        a.register("victim@corp.id", "attacker-pw-123", "Squatter").await.unwrap();
+        assert_eq!(code(a.login("victim@corp.id", "attacker-pw-123").await), 403);
+        // korban mendaftar: respons identik dengan sukses (tidak terkunci, tidak ada enumerasi)
+        assert!(matches!(a.register("victim@corp.id", PW, "Victim").await, Ok(Registration::AlreadyRegistered { .. })));
+        // korban lewat SSO mengambil alih akun, tanpa bantuan admin
+        assert!(a.sso_login(idp("victim@corp.id", true, "victim-sub")).await.is_ok());
+        assert_eq!(code(a.login("victim@corp.id", "attacker-pw-123").await), 401);
+    }
+
+    #[tokio::test]
+    async fn sso_link_wipes_password_and_sessions_so_a_pre_hijacker_cannot_survive() {
+        let a = auth_sso(false, &[]).await;
+        // penyerang mendaftar dengan email korban; korban mengeklik tautan verifikasi yang masuk ke kotak suratnya
+        let token = token_of(a.register("victim@corp.id", "attacker-pw-123", "Squatter").await.unwrap());
+        a.verify_email(&token).await.unwrap();
+        let attacker = a.login("victim@corp.id", "attacker-pw-123").await.unwrap();
+
+        // korban lalu login lewat SSO: identitas tertaut ke akun yang sama
+        a.sso_login(idp("victim@corp.id", true, "victim-sub")).await.unwrap();
+
+        assert_eq!(code(a.login("victim@corp.id", "attacker-pw-123").await), 401, "password penyerang harus mati");
+        assert_eq!(code(a.refresh(&attacker.refresh_token).await), 401, "sesi penyerang harus dicabut");
+    }
+
+    #[tokio::test]
+    async fn google_personal_account_with_company_email_is_rejected_by_hd() {
+        let mut a = auth_sso(true, &["corp.id"]).await;
+        a.oidc_policy.as_mut().unwrap().require_hosted_domain = true;
+        // akun Google pribadi (mis. mantan karyawan) ber-email @corp.id: tidak punya `hd`
+        assert_eq!(code(a.sso_login(idp("ex@corp.id", true, "s1")).await), 403);
+        // hd domain lain
+        let mut other = idp("ex@corp.id", true, "s2");
+        other.hosted_domain = Some("evil.com".into());
+        assert_eq!(code(a.sso_login(other).await), 403);
+        // Workspace sah
+        let mut ok = idp("emp@corp.id", true, "s3");
+        ok.hosted_domain = Some("corp.id".into());
+        assert!(a.sso_login(ok).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn revocation_wins_even_if_the_store_consume_ignores_the_family() {
+        let a = auth().await;
+        a.register("a@x.io", PW, "A").await.unwrap();
+        let rt = a.login("a@x.io", PW).await.unwrap().refresh_token;
+        a.tokens.lax_consume.store(true, std::sync::atomic::Ordering::SeqCst);
+        // tombstone family sudah commit, tetapi baris token ini belum ikut ditandai (urutan commit)
+        let fam = a.tokens.tokens.lock().unwrap().values().next().unwrap().family_id.clone();
+        a.tokens.tombstones.lock().unwrap().insert(fam);
+        assert_eq!(code(a.refresh(&rt).await), 401);
+        // ditolak SEBELUM menerbitkan: tidak ada token baru yang sempat tersimpan
+        assert_eq!(a.tokens.tokens.lock().unwrap().len(), 1);
     }
 }

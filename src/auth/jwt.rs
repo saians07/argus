@@ -9,7 +9,19 @@ use crate::errors::error::ArgusErr;
 
 pub(super) const MAX_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(60 * 60);
 pub(super) const MAX_SESSION_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+pub(super) const MAX_EMAIL_VERIFICATION_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub(super) const MAX_REFRESH_TOKEN_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EmailVerificationClaims {
+    sub: i64,
+    email: String,
+    iss: String,
+    aud: String,
+    jti: String,
+    iat: u64,
+    exp: u64,
+}
 
 pub(super) struct JwtManager {
     encoding_key: EncodingKey,
@@ -92,6 +104,39 @@ impl JwtManager {
         validation.set_issuer(&[&self.issuer]);
         decode::<Claims>(token, &self.decoding_key, &validation)
             .map(|data| data.claims)
+            .map_err(|_| ArgusErr::UNAUTHENTICATED)
+    }
+
+    /// Audience khusus agar token verifikasi tidak pernah diterima sebagai access token (dan sebaliknya).
+    fn verification_audience(&self) -> String {
+        format!("{}#email-verification", self.audience)
+    }
+
+    pub fn sign_email_verification(&self, user_id: i64, email: &str, ttl: Duration) -> Result<String, ArgusErr> {
+        let now = Utc::now().timestamp() as u64;
+        let claims = EmailVerificationClaims {
+            sub: user_id,
+            email: email.to_owned(),
+            iss: self.issuer.clone(),
+            aud: self.verification_audience(),
+            jti: rand::rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect(),
+            iat: now,
+            exp: now + ttl.as_secs(),
+        };
+        encode(&Header::new(Algorithm::RS256), &claims, &self.encoding_key)
+            .map_err(|e| ArgusErr::operation("Failed to sign verification token", e))
+    }
+
+    /// Mengembalikan `(user_id, email)`. Tanpa leeway: token verifikasi kedaluwarsa tepat waktu.
+    pub fn verify_email_verification(&self, token: &str) -> Result<(i64, String), ArgusErr> {
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.validate_exp = true;
+        validation.leeway = 0;
+        validation.set_audience(&[self.verification_audience()]);
+        validation.set_issuer(&[&self.issuer]);
+        validation.set_required_spec_claims(&["exp", "aud", "iss"]);
+        decode::<EmailVerificationClaims>(token, &self.decoding_key, &validation)
+            .map(|d| (d.claims.sub, d.claims.email))
             .map_err(|_| ArgusErr::UNAUTHENTICATED)
     }
 

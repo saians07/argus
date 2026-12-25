@@ -7,6 +7,12 @@ pub struct AuthConfig {
     /// Batas operasi hash/verify password Argon2 yang berjalan bersamaan (1..=256).
     /// Argon2 default memakai ~19 MiB per operasi; sesuaikan dengan memori & jumlah core.
     pub max_concurrent_password_ops: usize,
+    /// Wajibkan email terverifikasi untuk login dan refresh (403 setelah password benar bila belum).
+    /// Rekomendasi: `true`. Pastikan user yang sudah ada punya `email_verified = true` sebelum
+    /// mengaktifkannya.
+    pub require_verified_email: bool,
+    /// Masa berlaku token verifikasi email. Rekomendasi: 24 jam. Maks. 7 hari.
+    pub email_verification_ttl: Duration,
 }
 
 pub struct JwtConfig {
@@ -43,6 +49,10 @@ pub struct OidcConfig {
     /// Jeda minimum antar refresh JWKS yang dipicu kegagalan verifikasi (rotasi key IdP).
     /// Mencegah penyerang memaksa fetch berulang dengan `kid` palsu. Default 60 detik.
     pub jwks_refresh_cooldown: Duration,
+    /// Bila `allowed_domains` terisi, wajibkan klaim `hd` (Google Workspace) ada dan termasuk
+    /// `allowed_domains`. Tanpa ini akun Google PRIBADI ber-email `@domain-anda` (mis. mantan
+    /// karyawan) lolos cek domain email. Default `true` untuk `google()`.
+    pub require_hosted_domain: bool,
 }
 
 impl OidcConfig {
@@ -55,7 +65,13 @@ impl OidcConfig {
             allowed_domains: Vec::new(),
             auto_provision: false,
             jwks_refresh_cooldown: Duration::from_secs(60),
+            require_hosted_domain: true,
         }
+    }
+
+    pub fn with_require_hosted_domain(mut self, required: bool) -> Self {
+        self.require_hosted_domain = required;
+        self
     }
 
     pub fn with_jwks_refresh_cooldown(mut self, cooldown: Duration) -> Self {

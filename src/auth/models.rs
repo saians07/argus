@@ -25,6 +25,30 @@ pub struct TokenPair {
     pub expires_in: u64,
 }
 
+/// Hasil `register`. Konsumen WAJIB memberi respons HTTP yang identik untuk kedua kasus
+/// (anti-enumerasi) dan hanya membedakannya lewat email yang dikirim ke alamat tersebut.
+#[derive(Clone)]
+pub enum Registration {
+    /// Akun baru dibuat. Kirim `verification_token` ke `email` (mis. sebagai tautan).
+    Created { email: String, verification_token: String },
+    /// Email sudah terdaftar. Jangan beri tahu lewat respons HTTP; kirim email
+    /// "seseorang mencoba mendaftar dengan alamat ini" ke `email`.
+    AlreadyRegistered { email: String },
+}
+
+impl std::fmt::Debug for Registration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Created { email, .. } => f
+                .debug_struct("Created")
+                .field("email", email)
+                .field("verification_token", &"<redacted>")
+                .finish(),
+            Self::AlreadyRegistered { email } => f.debug_struct("AlreadyRegistered").field("email", email).finish(),
+        }
+    }
+}
+
 /// Data refresh token yang tersimpan di TokenStore.
 #[derive(Clone)]
 pub struct StoredToken {
@@ -75,6 +99,8 @@ pub(super) struct OidcUser {
     pub email: String,
     pub email_verified: bool,
     pub fullname: String,
+    /// Klaim `hd` Google Workspace (domain hosted), bila ada. Akun Google pribadi tidak punya.
+    pub hosted_domain: Option<String>,
 }
 
 // Debug dibuat manual: field sensitif tidak boleh ikut tercetak oleh `{:?}` / `tracing::debug!(?x)`.

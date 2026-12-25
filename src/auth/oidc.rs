@@ -179,10 +179,11 @@ impl OidcClient {
         let id_token = token_response.id_token().ok_or(ArgusErr::UNAUTHENTICATED)?;
         let nonce = Nonce::new(session.nonce.clone());
 
+        let hd = hosted_domain(&id_token.to_string());
         let client = self.client();
         let verified = id_token
             .claims(&client.id_token_verifier(), &nonce)
-            .map(extract_user);
+            .map(|c| extract_user(c, hd.clone()));
 
         match verified {
             Ok(user) => Ok(user),
@@ -194,7 +195,7 @@ impl OidcClient {
                 let client = self.client();
                 id_token
                     .claims(&client.id_token_verifier(), &nonce)
-                    .map(extract_user)
+                    .map(|c| extract_user(c, hd.clone()))
                     .map_err(|_| ArgusErr::UNAUTHENTICATED)
             }
             Err(_) => Err(ArgusErr::UNAUTHENTICATED),
@@ -218,7 +219,16 @@ fn require_https_or_loopback(url: &openidconnect::url::Url, what: &str) -> Resul
     }
 }
 
-fn extract_user(claims: &openidconnect::core::CoreIdTokenClaims) -> OidcUser {
+/// Baca klaim `hd` dari payload JWT. Dipakai HANYA setelah `claims()` memverifikasi tanda tangan;
+/// nilainya dibuang bila verifikasi gagal.
+fn hosted_domain(jwt: &str) -> Option<String> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let payload = URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1)?).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+    v.get("hd")?.as_str().map(str::to_lowercase)
+}
+
+fn extract_user(claims: &openidconnect::core::CoreIdTokenClaims, hosted_domain: Option<String>) -> OidcUser {
     let email = claims
         .email()
         .map(|e| e.as_str().to_owned())
@@ -235,6 +245,7 @@ fn extract_user(claims: &openidconnect::core::CoreIdTokenClaims) -> OidcUser {
         email,
         email_verified: claims.email_verified().unwrap_or(false),
         fullname,
+        hosted_domain,
     }
 }
 

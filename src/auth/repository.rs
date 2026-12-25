@@ -60,6 +60,10 @@ pub trait UserRepository: Send + Sync {
     /// Tautkan identitas SSO ke user yang sudah ada. Implementasi wajib menjaga
     /// `UNIQUE(issuer, subject)` dan `UNIQUE(user_id, issuer)`, serta mengembalikan error
     /// jika user sudah punya identitas dari issuer tsb.
+    ///
+    /// Dalam transaksi yang SAMA wajib mengosongkan `password_hash`: akun menjadi SSO-only.
+    /// Tanpa ini, orang yang lebih dulu mendaftar dengan email korban (lalu korban mengeklik
+    /// tautan verifikasi yang terkirim ke kotak masuknya) tetap memegang password yang sah.
     async fn link_identity(
         &self,
         user_id: i64,
@@ -78,4 +82,7 @@ pub trait UserRepository: Send + Sync {
         issuer: &str,
         subject: &str,
     ) -> Result<(), ArgusErr>;
+
+    /// Tandai email user terverifikasi. Idempoten: tidak error bila sudah terverifikasi.
+    async fn mark_email_verified(&self, user_id: i64) -> Result<(), ArgusErr>;
 }

@@ -105,6 +105,10 @@ impl UserRepository for Users {
         self.identities.lock().unwrap().push((iss.into(), sub.into(), u.id));
         Ok(u)
     }
+    async fn mark_email_verified(&self, uid: i64) -> Result<(), ArgusErr> {
+        self.rows.lock().unwrap().iter_mut().find(|u| u.id == uid).ok_or(ArgusErr::NOTFOUND)?.email_verified = true;
+        Ok(())
+    }
     async fn claim_unverified_with_identity(&self, uid: i64, iss: &str, sub: &str) -> Result<(), ArgusErr> {
         let mut rows = self.rows.lock().unwrap();
         let u = rows.iter_mut().find(|u| u.id == uid).ok_or(ArgusErr::NOTFOUND)?;
@@ -122,6 +126,9 @@ impl UserRepository for Users {
             return Err(ArgusErr::BADREQUEST);
         }
         ids.push((iss.into(), sub.into(), uid));
+        if let Some(u) = self.rows.lock().unwrap().iter_mut().find(|u| u.id == uid) {
+            u.password_hash.clear(); // kontrak: link_identity menjadikan akun SSO-only
+        }
         Ok(())
     }
 }
@@ -151,8 +158,9 @@ impl TokenStore for Tokens {
     }
     async fn consume(&self, t: &str) -> Result<Option<StoredToken>, ArgusErr> {
         let mut m = self.rows.lock().unwrap();
+        let tomb = self.tombstones.lock().unwrap();
         Ok(match m.get_mut(t) {
-            Some(x) if !x.revoked => {
+            Some(x) if !x.revoked && !tomb.contains(&x.family_id) => {
                 x.revoked = true;
                 Some(x.clone())
             }
@@ -189,6 +197,8 @@ fn config(oidc: Option<OidcConfig>) -> AuthConfig {
         },
         oidc,
         max_concurrent_password_ops: 4,
+        require_verified_email: false,
+        email_verification_ttl: Duration::from_secs(86400),
     }
 }
 
@@ -278,6 +288,7 @@ async fn idp(claims: serde_json::Value, nonce: &'static str) -> (OidcConfig, Arc
         allowed_domains: vec![],
         auto_provision: false,
         jwks_refresh_cooldown: Duration::from_secs(60),
+        require_hosted_domain: false,
     };
     (cfg, st)
 }
@@ -420,6 +431,26 @@ async fn a8_empty_and_weak_passwords_rejected() {
 }
 
 #[tokio::test]
+async fn b5_register_responses_do_not_reveal_existing_accounts() {
+    let (a, _, _) = mk(None).await;
+    let first = a.register("ada@x.io", PW, "u").await;
+    let again = a.register("ada@x.io", PW, "u").await;
+    // keduanya Ok (tidak ada 400 untuk duplikat); hanya varian-nya yang beda, untuk email yang dikirim konsumen
+    assert!(matches!(first, Ok(Registration::Created { .. })));
+    assert!(matches!(again, Ok(Registration::AlreadyRegistered { .. })));
+
+    // waktu proses sebanding: keduanya menjalankan hash Argon2
+    let t = Instant::now();
+    a.register("new@x.io", PW, "u").await.unwrap();
+    let created = t.elapsed();
+    let t = Instant::now();
+    a.register("new@x.io", PW, "u").await.unwrap();
+    let existing = t.elapsed();
+    println!("TIMING register baru={created:?} sudah_ada={existing:?}");
+    assert!(existing * 3 > created, "pendaftaran duplikat terlalu cepat dibanding pendaftaran baru");
+}
+
+#[tokio::test]
 async fn a9_invalid_token_is_401() {
     let (a, _, _) = mk(None).await;
     assert_eq!(code(a.verify_token("garbage")), 401);
@@ -429,7 +460,7 @@ async fn a9_invalid_token_is_401() {
 async fn b4_email_case_does_not_create_duplicate_account() {
     let (a, u, _) = mk(None).await;
     a.register("user@x.io", PW, "u").await.unwrap();
-    assert!(a.register("User@X.io", PW, "u").await.is_err());
+    assert!(matches!(a.register("User@X.io", PW, "u").await, Ok(Registration::AlreadyRegistered { .. })));
     assert_eq!(u.len(), 1);
     assert!(a.login("USER@x.io", PW).await.is_ok());
 }
@@ -457,6 +488,32 @@ async fn b2b_forced_jwks_refresh_is_rate_limited() {
     st.lock().unwrap().key = "idp2";
     // cooldown default 60 detik: kegagalan verifikasi tidak boleh memicu fetch JWKS tanpa batas
     assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 401);
+}
+
+#[tokio::test]
+async fn b6_google_hd_claim_is_enforced_end_to_end() {
+    let corp = |c: OidcConfig| c.with_auto_provision(true).with_allowed_domains(vec!["corp.id".into()]).with_require_hosted_domain(true);
+
+    // akun pribadi ber-email @corp.id: tidak ada klaim hd -> ditolak
+    let (c, _) = idp(claims("ex", "ex@corp.id", true), "N").await;
+    let (a, u, _) = mk(Some(corp(c))).await;
+    assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
+    assert_eq!(u.len(), 0);
+
+    // hd domain lain -> ditolak
+    let mut cl = claims("ex", "ex@corp.id", true);
+    cl["hd"] = "evil.com".into();
+    let (c, _) = idp(cl, "N").await;
+    let (a, _, _) = mk(Some(corp(c))).await;
+    assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
+
+    // Workspace sah -> diterima
+    let mut cl = claims("emp", "emp@corp.id", true);
+    cl["hd"] = "CORP.id".into();
+    let (c, _) = idp(cl, "N").await;
+    let (a, u, _) = mk(Some(corp(c))).await;
+    assert!(a.oidc_callback("code", "S", &session()).await.is_ok());
+    assert_eq!(u.len(), 1);
 }
 
 #[tokio::test]

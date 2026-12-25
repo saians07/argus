@@ -24,6 +24,9 @@ pub enum ArgusErr {
     #[error("The requested resource was not found.")]
     NOTFOUND,
 
+    #[error("The service is temporarily overloaded. Try again later.")]
+    UNAVAILABLE, // 503
+
     #[error("{0}")]
     #[serde(skip)]
     IOError(io::Error),
@@ -54,6 +57,7 @@ impl ArgusErr {
             ArgusErr::UNAUTHENTICATED => 401,
             ArgusErr::BADREQUEST => 400,
             ArgusErr::NOTFOUND => 404,
+            ArgusErr::UNAVAILABLE => 503,
             ArgusErr::Operation {
                 operation: _,
                 source: _,
