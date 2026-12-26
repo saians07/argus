@@ -2,9 +2,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use rand::{Rng, distr::Alphanumeric};
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode};
-
-use sha2::{Digest, Sha256};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode, jwk::{Jwk, ThumbprintHash}};
 
 use super::{
     config::{JwtAlgorithm, JwtConfig},
@@ -61,7 +59,7 @@ impl VerifyingKey {
             JwtAlgorithm::EdDSA => DecodingKey::from_ed_pem(bytes),
         }
         .map_err(|e| ArgusErr::operation("Failed to load JWT public key", e))?;
-        Ok(Self { kid: key_id(pem), algorithm: to_jwt(algorithm), key })
+        Ok(Self { kid: key_id(&key)?, algorithm: to_jwt(algorithm), key })
     }
 }
 
@@ -74,11 +72,13 @@ fn to_jwt(a: JwtAlgorithm) -> Algorithm {
     }
 }
 
-/// `kid` diturunkan dari isi public key, jadi tidak perlu dikonfigurasi dan tetap sama setelah
-/// key pindah ke `previous_keys`. Baris BEGIN/END dan whitespace diabaikan.
-fn key_id(pem: &str) -> String {
-    let body: String = pem.lines().map(str::trim).filter(|l| !l.starts_with("-----")).collect();
-    Sha256::digest(body.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+/// `kid` = JWK thumbprint (RFC 7638), dihitung dari key-nya, bukan dari teks PEM. Key yang sama
+/// dalam format lain (PKCS#1 atau SPKI, dengan komentar) tetap mendapat `kid` yang sama setelah
+/// pindah ke `previous_keys`.
+fn key_id(key: &DecodingKey) -> Result<String, ArgusErr> {
+    Jwk::from_decoding_key(key, None)
+        .and_then(|jwk| jwk.thumbprint(ThumbprintHash::SHA256))
+        .map_err(|e| ArgusErr::operation("Failed to derive JWT key id", e))
 }
 
 pub(super) struct JwtManager {

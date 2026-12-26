@@ -43,15 +43,19 @@ fn is_common(password: &str) -> bool {
         .contains(password.to_lowercase().as_str())
 }
 
-/// Hash dibuat dengan algoritma/parameter selain yang dipakai sekarang?
-pub fn needs_rehash(hash: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(hash) else { return false };
-    parsed.algorithm != argon2::ARGON2ID_IDENT
-        || parsed.version != Some(argon2::Version::default().into())
-        || Params::try_from(&parsed).map_or(true, |p| {
-            let d = Params::default();
-            (p.m_cost(), p.t_cost(), p.p_cost()) != (d.m_cost(), d.t_cost(), d.p_cost())
-        })
+/// Parameter untuk memperbarui hash ini, atau `None` bila tidak perlu: algoritmanya sudah benar dan
+/// biayanya (memori x iterasi) minimal sama dengan bawaan. Tidak pernah menurunkan memori atau
+/// iterasi, sehingga hash impor yang sengaja dibuat lebih kuat tidak dilemahkan.
+pub fn upgrade_params(hash: &str) -> Option<Params> {
+    let parsed = PasswordHash::new(hash).ok()?;
+    let d = Params::default();
+    let Ok(p) = Params::try_from(&parsed) else { return Some(d) };
+    let cost = |p: &Params| u64::from(p.m_cost()) * u64::from(p.t_cost());
+    let current = parsed.algorithm == argon2::ARGON2ID_IDENT && parsed.version == Some(argon2::Version::default().into());
+    if current && cost(&p) >= cost(&d) {
+        return None;
+    }
+    Params::new(p.m_cost().max(d.m_cost()), p.t_cost().max(d.t_cost()), d.p_cost(), None).ok()
 }
 
 const COMMON_BASES: &[&str] = &[
@@ -94,8 +98,12 @@ pub fn validate_attempt(password: &str) -> Result<(), ArgusErr> {
 }
 
 pub fn hash(password: &str) -> Result<String, ArgusErr> {
+    hash_with(password, Params::default())
+}
+
+fn hash_with(password: &str, params: Params) -> Result<String, ArgusErr> {
     let salt = SaltString::generate(&mut OsRng);
-    Argon2::default()
+    Argon2::new(argon2::Algorithm::default(), argon2::Version::default(), params)
         .hash_password(password.as_bytes(), &salt)
         .map(|h| h.to_string())
         .map_err(|e| ArgusErr::operation_ori(e.to_string()))
@@ -150,6 +158,10 @@ pub async fn hash_async(limit: &Arc<Semaphore>, password: String) -> Result<Stri
     run_limited(limit, move || hash(&password)).await?
 }
 
+pub async fn rehash_async(limit: &Arc<Semaphore>, password: String, params: Params) -> Result<String, ArgusErr> {
+    run_limited(limit, move || hash_with(&password, params)).await?
+}
+
 pub async fn verify_async(
     limit: &Arc<Semaphore>,
     password: String,
@@ -181,8 +193,8 @@ mod tests {
 
     #[test]
     fn rehash_only_for_outdated_parameters() {
-        assert!(!needs_rehash(&hash("x").unwrap()));
-        assert!(!needs_rehash("") && !needs_rehash("rusak"));
+        assert!(upgrade_params(&hash("x").unwrap()).is_none());
+        assert!(upgrade_params("").is_none() && upgrade_params("rusak").is_none());
         let salt = SaltString::generate(&mut OsRng);
         let old = |alg, m, t| {
             Argon2::new(alg, argon2::Version::V0x13, Params::new(m, t, 1, None).unwrap())
@@ -190,8 +202,18 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert!(needs_rehash(&old(argon2::Algorithm::Argon2id, 8192, 1)));
-        assert!(needs_rehash(&old(argon2::Algorithm::Argon2i, 19456, 2)));
+        let target = |h: &str| upgrade_params(h).map(|p| (p.m_cost(), p.t_cost()));
+        use argon2::Algorithm::{Argon2i, Argon2id};
+        assert_eq!(target(&old(Argon2id, 8192, 1)), Some((19456, 2)));
+        assert_eq!(target(&old(Argon2i, 19456, 2)), Some((19456, 2)));
+        // tidak pernah turun: yang lebih kuat dibiarkan, dan ganti algoritma mempertahankan biayanya
+        for (m, t) in [(65536, 3), (47104, 1), (19456, 3)] {
+            assert_eq!(target(&old(Argon2id, m, t)), None, "m={m} t={t}");
+        }
+        assert_eq!(target(&old(Argon2i, 32768, 3)), Some((32768, 3)));
+        assert_eq!(target(&old(Argon2id, 8192, 3)), Some((19456, 3)));
+        let upgraded = hash_with("x", upgrade_params(&old(Argon2i, 32768, 3)).unwrap()).unwrap();
+        assert!(verify("x", &upgraded).unwrap() && upgrade_params(&upgraded).is_none());
     }
 
     #[tokio::test]
