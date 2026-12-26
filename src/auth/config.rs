@@ -1,13 +1,23 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
+
+use super::{breach::BreachedPasswordChecker, mfa::MfaConfig, rate_limit::RateLimits};
 
 pub struct AuthConfig {
     pub jwt: JwtConfig,
     /// Isi jika ingin mengaktifkan SSO Google. Kosongkan untuk menonaktifkan.
     pub oidc: Option<OidcConfig>,
+    pub password: PasswordPolicy,
+    /// Sediakan TOTP dan passkey sebagai faktor kedua. `None` = tidak tersedia. Mendaftarkannya
+    /// tetap pilihan user, tetapi yang sudah mendaftar selalu diminta di setiap login. Mengubahnya
+    /// kembali ke `None` mematikan MFA untuk semua user.
+    pub mfa: Option<MfaConfig>,
+    /// Batas percobaan login dan pengiriman email. `RateLimits::in_memory()` cukup untuk satu
+    /// instance; untuk beberapa instance pakai limiter bersama (mis. `IrisRateLimiter`).
+    pub rate_limits: RateLimits,
     /// Batas operasi hash/verify password Argon2 yang berjalan bersamaan (1..=64).
     /// Argon2 default memakai ~19 MiB per operasi; sesuaikan dengan memori & jumlah core.
     pub max_concurrent_password_ops: usize,
-    /// Wajibkan email terverifikasi untuk login dan refresh (403 setelah password benar bila belum).
+    /// Wajibkan email terverifikasi untuk login dan refresh (login 401, refresh 403 bila belum).
     /// Rekomendasi: `true`. Pastikan user yang sudah ada punya `email_verified = true` sebelum
     /// mengaktifkannya.
     pub require_verified_email: bool,
@@ -15,11 +25,65 @@ pub struct AuthConfig {
     pub email_verification_ttl: Duration,
 }
 
-pub struct JwtConfig {
-    /// Private key RSA dalam format PEM, digunakan untuk sign JWT.
-    pub private_key_pem: String,
-    /// Public key RSA dalam format PEM, digunakan untuk verify JWT.
+/// Syarat password baru. Daftar password umum bawaan selalu dicek.
+#[derive(Clone)]
+pub struct PasswordPolicy {
+    /// Panjang minimum dalam karakter (8..=64). Default 15, batas NIST SP 800-63B-4 untuk password
+    /// sebagai satu-satunya faktor. Nilai lebih kecil hanya wajar bila ada faktor kedua.
+    pub min_length: usize,
+    /// Pengecekan password bocor, mis. `HibpChecker`. Default `None`.
+    pub breach_checker: Option<Arc<dyn BreachedPasswordChecker>>,
+}
+
+impl Default for PasswordPolicy {
+    fn default() -> Self {
+        Self { min_length: 15, breach_checker: None }
+    }
+}
+
+impl PasswordPolicy {
+    pub fn with_min_length(mut self, chars: usize) -> Self {
+        self.min_length = chars;
+        self
+    }
+
+    pub fn with_breach_checker(mut self, checker: impl BreachedPasswordChecker + 'static) -> Self {
+        self.breach_checker = Some(Arc::new(checker));
+        self
+    }
+}
+
+/// Algoritma tanda tangan JWT. Semuanya asimetris; format key PEM (private PKCS#8, public SPKI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JwtAlgorithm {
+    /// RSA PKCS#1 v1.5, >= 2048 bit.
+    RS256,
+    /// RSA-PSS, >= 2048 bit.
+    PS256,
+    /// ECDSA P-256.
+    ES256,
+    /// Ed25519.
+    EdDSA,
+}
+
+/// Public key lama yang masih diterima selama masa rotasi.
+#[derive(Debug, Clone)]
+pub struct VerificationKey {
     pub public_key_pem: String,
+    pub algorithm: JwtAlgorithm,
+}
+
+pub struct JwtConfig {
+    /// Algoritma key penandatangan. Rekomendasi untuk key baru: `ES256` atau `EdDSA`.
+    pub algorithm: JwtAlgorithm,
+    /// Private key (PEM), digunakan untuk sign JWT.
+    pub private_key_pem: String,
+    /// Public key pasangannya (PEM), digunakan untuk verify JWT.
+    pub public_key_pem: String,
+    /// Key lama yang tokennya masih diterima. Rotasi terjadwal: pasang key baru di atas, pindahkan
+    /// public key lama ke sini, hapus setelah token terpanjang kedaluwarsa (access token atau
+    /// `email_verification_ttl`). Key BOCOR jangan ditaruh di sini: hapus langsung.
+    pub previous_keys: Vec<VerificationKey>,
     /// Masa berlaku access token. Rekomendasi: 15 menit.
     pub access_token_ttl: Duration,
     /// Masa berlaku refresh token. Rekomendasi: 7 hari.
@@ -60,6 +124,10 @@ pub struct OidcConfig {
     /// `allowed_domains`. Tanpa ini akun Google PRIBADI ber-email `@domain-anda` (mis. mantan
     /// karyawan) lolos cek domain email. Default `true` untuk `google()`.
     pub require_hosted_domain: bool,
+    /// Login hanya diterima bila klaim `amr` memuat salah satu nilai ini, mis. `["mfa"]`
+    /// (RFC 8176). Kosong = tidak dicek. Ditolak saat startup untuk Google, karena Google tidak
+    /// mengirim `amr`; wajibkan 2-Step Verification di admin Workspace.
+    pub required_amr: Vec<String>,
 }
 
 pub(super) const GOOGLE_ISSUER: &str = "https://accounts.google.com";
@@ -75,7 +143,13 @@ impl OidcConfig {
             auto_provision: false,
             jwks_refresh_cooldown: Duration::from_secs(60),
             require_hosted_domain: true,
+            required_amr: Vec::new(),
         }
+    }
+
+    pub fn with_required_amr(mut self, any_of: Vec<String>) -> Self {
+        self.required_amr = any_of;
+        self
     }
 
     pub fn with_require_hosted_domain(mut self, required: bool) -> Self {

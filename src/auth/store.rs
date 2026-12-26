@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::models::StoredToken;
 use crate::errors::error::ArgusErr;
@@ -26,9 +26,9 @@ pub trait TokenStore: Send + Sync {
         &self,
         user_id: i64,
         family_id: &str,
-        family_expires_at: DateTime<Utc>,
+        family_expires_at: Timestamp,
         token: &str,
-        expires_at: DateTime<Utc>,
+        expires_at: Timestamp,
     ) -> Result<(), ArgusErr>;
 
     /// Cari token apa pun statusnya (aktif maupun sudah dipakai/dicabut). `revoked` wajib bernilai
@@ -53,4 +53,9 @@ pub trait TokenStore: Send + Sync {
 
     /// True jika family sudah dicabut. Family yang tidak dikenal dianggap belum dicabut.
     async fn is_family_revoked(&self, family_id: &str) -> Result<bool, ArgusErr>;
+
+    /// True hanya jika family DIKENAL, belum dicabut, dan `family_expires_at` belum lewat. Berbeda
+    /// dari `is_family_revoked`, family yang tidak dikenal = `false`, supaya hilangnya data sesi
+    /// berarti ditolak. Wajib membaca data terbaru (primary, bukan replica atau cache).
+    async fn is_family_active(&self, family_id: &str) -> Result<bool, ArgusErr>;
 }

@@ -6,12 +6,13 @@ edition = "2024"
 
 [dependencies]
 async-trait = "0.1.92"
-chrono = { version = "0.4.45", features = ["serde"] }
+jiff = { version = "1.1", optional = true, features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 apalis = { version = "1.3.0", optional = true, features = ["retry"] }
-apalis-cron = { version = "1.3.0", optional = true }
-cron = { version = "0.17",optional = true }
+# Tanpa default features: fitur `cron` bawaan menarik chrono dan chrono-tz.
+apalis-cron = { version = "1.5", optional = true, default-features = false, features = ["jiff", "serde"] }
+jiff-cron = { version = "0.3", optional = true }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"], optional = true }
 
@@ -21,15 +22,22 @@ jsonwebtoken = { version = "12.0", optional = true, default-features = false, fe
 openidconnect = { version = "4.1", optional = true, default-features = false, features = ["reqwest", "rustls-tls"] }
 rand = { version = "0.9", optional = true }
 sha2 = { version = "0.10", optional = true }
+sha1 = { version = "0.10", optional = true } # format API Have I Been Pwned
 serde_json = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
+aws-lc-rs = { version = "1", optional = true } # AES-256-GCM untuk data MFA; sudah dibawa jsonwebtoken
+totp-rs = { version = "6", optional = true, default-features = false, features = ["std", "otpauth"] }
+# State passkey diserialisasi ke token terenkripsi sekali pakai, lihat src/auth/mfa.rs.
+webauthn-rs = { version = "0.6", optional = true, default-features = false, features = ["danger-allow-state-serialisation"] }
 tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
 
 [features]
-log = ["dep:tracing-subscriber"]
-scheduler = ["dep:apalis", "dep:apalis-cron", "dep:cron"]
-auth = ["dep:argon2", "dep:jsonwebtoken", "dep:openidconnect", "dep:rand", "dep:sha2", "dep:tokio", "dep:serde_json", "dep:base64"]
+log = ["dep:tracing-subscriber", "dep:jiff"]
+scheduler = ["dep:apalis", "dep:apalis-cron", "dep:jiff-cron"]
+auth = ["dep:jiff", "dep:argon2", "dep:jsonwebtoken", "dep:openidconnect", "dep:rand", "dep:sha2", "dep:sha1", "dep:tokio", "dep:serde_json", "dep:base64", "dep:aws-lc-rs", "dep:totp-rs", "dep:webauthn-rs"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
 rsa = { version = "0.9", features = ["pem"] }
+aws-lc-rs = "1"
+webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }

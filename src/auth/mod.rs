@@ -1,6 +1,9 @@
 pub mod authenticator;
+pub mod breach;
 pub mod config;
+pub mod mfa;
 pub mod models;
+pub mod rate_limit;
 pub mod repository;
 pub mod store;
 
@@ -9,7 +12,16 @@ mod oidc;
 mod password;
 
 pub use authenticator::ArgusAuth;
-pub use config::{AuthConfig, JwtConfig, OidcConfig};
-pub use models::{AuthUser, Claims, OidcSession, Registration, SsoLogin, SsoOutcome, StoredToken, TokenPair};
+pub use breach::{BreachedPasswordChecker, HibpChecker};
+pub use config::{AuthConfig, JwtAlgorithm, JwtConfig, OidcConfig, PasswordPolicy, VerificationKey};
+pub use mfa::{
+    LoginOutcome, MfaChallenge, MfaConfig, MfaEnrolled, MfaFactor, MfaKind, MfaProof, MfaRecord,
+    MfaResponse, MfaStatus, MfaStore, PasskeyEnrollment, TotpEnrollment,
+};
+pub use models::{
+    AuthUser, Claims, EmailChanged, OidcSession, Registration, SsoAuthContext, SsoLogin, SsoOutcome,
+    StoredToken, TokenPair,
+};
+pub use rate_limit::{ClientBan, Limit, PERMANENT_BAN, MemoryRateLimiter, RateLimiter, RateLimits};
 pub use repository::UserRepository;
 pub use store::TokenStore;

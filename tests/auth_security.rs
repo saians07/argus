@@ -17,7 +17,7 @@ use argus::{
     auth::*,
     errors::error::ArgusErr,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -114,6 +114,39 @@ impl UserRepository for Users {
         u.email_verified = true;
         Ok(true)
     }
+    async fn reset_password(&self, uid: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+        let mut rows = self.rows.lock().unwrap();
+        let Some(u) = rows.iter_mut().find(|u| u.id == uid && u.is_active && u.password_hash == expected) else {
+            return Ok(false);
+        };
+        u.password_hash = new.into();
+        u.email_verified = true;
+        Ok(true)
+    }
+    async fn replace_password_hash(&self, uid: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+        let mut rows = self.rows.lock().unwrap();
+        let Some(u) = rows.iter_mut().find(|u| u.id == uid && u.is_active && u.password_hash == expected) else {
+            return Ok(false);
+        };
+        u.password_hash = new.into();
+        Ok(true)
+    }
+    async fn change_email(&self, uid: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+        let mut rows = self.rows.lock().unwrap();
+        let Some(u) = rows.iter_mut().find(|u| u.id == uid && u.is_active && u.email == expected) else {
+            return Ok(false);
+        };
+        u.email = new.into();
+        u.email_verified = true;
+        Ok(true)
+    }
+    async fn offboard(&self, uid: i64) -> Result<bool, ArgusErr> {
+        let mut rows = self.rows.lock().unwrap();
+        let Some(u) = rows.iter_mut().find(|u| u.id == uid) else { return Ok(false) };
+        u.is_active = false;
+        u.password_hash.clear();
+        Ok(true)
+    }
     async fn claim_unverified_with_identity(&self, uid: i64, iss: &str, sub: &str) -> Result<(), ArgusErr> {
         let mut rows = self.rows.lock().unwrap();
         let u = rows.iter_mut().find(|u| u.id == uid).ok_or(ArgusErr::NOTFOUND)?;
@@ -146,7 +179,7 @@ struct Tokens {
 
 #[async_trait::async_trait]
 impl TokenStore for Tokens {
-    async fn store(&self, uid: i64, fam: &str, fam_exp: DateTime<Utc>, t: &str, exp: DateTime<Utc>) -> Result<(), ArgusErr> {
+    async fn store(&self, uid: i64, fam: &str, fam_exp: Timestamp, t: &str, exp: Timestamp) -> Result<(), ArgusErr> {
         for _ in 0..3 {
             tokio::task::yield_now().await; // jendela race logout vs refresh
         }
@@ -184,6 +217,10 @@ impl TokenStore for Tokens {
         }
         Ok(())
     }
+    async fn is_family_active(&self, f: &str) -> Result<bool, ArgusErr> {
+        let known = self.rows.lock().unwrap().values().any(|t| t.family_id == f && t.family_expires_at > Timestamp::now());
+        Ok(known && !self.tombstones.lock().unwrap().contains(f))
+    }
     async fn is_family_revoked(&self, f: &str) -> Result<bool, ArgusErr> {
         Ok(self.tombstones.lock().unwrap().contains(f))
     }
@@ -192,6 +229,8 @@ impl TokenStore for Tokens {
 fn config(oidc: Option<OidcConfig>) -> AuthConfig {
     AuthConfig {
         jwt: JwtConfig {
+            algorithm: JwtAlgorithm::RS256,
+            previous_keys: vec![],
             private_key_pem: pair("app").private_pem.clone(),
             public_key_pem: pair("app").public_pem.clone(),
             access_token_ttl: Duration::from_secs(900),
@@ -201,9 +240,28 @@ fn config(oidc: Option<OidcConfig>) -> AuthConfig {
             issuer: "argus-test".into(),
         },
         oidc,
+        mfa: None,
+        password: PasswordPolicy::default(),
+        rate_limits: {
+            let mut l = RateLimits::in_memory(); // cooldown email diuji di unit test
+            l.email.max = u32::MAX;
+            l
+        },
         max_concurrent_password_ops: 4,
         require_verified_email: false,
         email_verification_ttl: Duration::from_secs(86400),
+    }
+}
+
+#[async_trait::async_trait]
+trait SignIn {
+    async fn signin(&self, email: &str, password: &str) -> Result<TokenPair, ArgusErr>;
+}
+
+#[async_trait::async_trait]
+impl SignIn for ArgusAuth<Users, Tokens> {
+    async fn signin(&self, email: &str, password: &str) -> Result<TokenPair, ArgusErr> {
+        self.login(email, password).await?.without_mfa()
     }
 }
 
@@ -269,7 +327,7 @@ async fn idp(claims: serde_json::Value, nonce: &'static str) -> (OidcConfig, Arc
                         g.saw_pkce_verifier |= r.contains("code_verifier=");
                         (g.claims.clone(), g.key)
                     };
-                    let now = Utc::now().timestamp();
+                    let now = Timestamp::now().as_second();
                     for (a, v) in [("iss", serde_json::json!(iss)), ("aud", "cid".into()), ("iat", now.into()), ("exp", (now + 300).into()), ("nonce", nonce.into())] {
                         c[a] = v;
                     }
@@ -294,6 +352,7 @@ async fn idp(claims: serde_json::Value, nonce: &'static str) -> (OidcConfig, Arc
         auto_provision: false,
         jwks_refresh_cooldown: Duration::from_secs(60),
         require_hosted_domain: false,
+        required_amr: vec![],
     };
     (cfg, st)
 }
@@ -313,13 +372,13 @@ async fn a1_pre_hijack_squatter_is_evicted_by_the_real_owner() {
     let (c, _) = idp(claims("victim", "victim@corp.id", true), "N").await;
     let (a, u, _) = mk(Some(c)).await;
     a.register("victim@corp.id", "attacker-pw-123", "x").await.unwrap();
-    let attacker = a.login("victim@corp.id", "attacker-pw-123").await.unwrap();
+    let attacker = a.signin("victim@corp.id", "attacker-pw-123").await.unwrap();
 
     // pemilik email sungguhan (dibuktikan IdP) masuk: akun diambil alih, bukan ditolak (anti-lockout)
     let owner = a.oidc_callback("code", "S", &session()).await.unwrap();
-    assert!(a.verify_token(&owner.tokens.access_token).is_ok());
+    assert!(a.verify_token(&owner.login.without_mfa().unwrap().access_token).is_ok());
 
-    assert_eq!(code(a.login("victim@corp.id", "attacker-pw-123").await), 401, "password penyerang harus mati");
+    assert_eq!(code(a.signin("victim@corp.id", "attacker-pw-123").await), 401, "password penyerang harus mati");
     assert_eq!(code(a.refresh(&attacker.refresh_token).await), 401, "sesi penyerang harus dicabut");
     assert_eq!(u.identities.lock().unwrap().len(), 1);
 }
@@ -344,9 +403,12 @@ async fn a3_no_auto_provisioning_by_default_and_domain_enforced() {
     assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
     assert_eq!(u.len(), 0);
 
-    let (c, _) = idp(claims("emp", "emp@corp.id", true), "N").await;
+    let mut emp = claims("emp", "emp@corp.id", true);
+    emp["auth_time"] = 1_798_267_845.into();
+    let (c, _) = idp(emp, "N").await;
     let (a, u, _) = mk(Some(c.with_allowed_domains(vec!["corp.id".into()]).with_auto_provision(true))).await;
-    assert!(a.oidc_callback("code", "S", &session()).await.is_ok());
+    let login = a.oidc_callback("code", "S", &session()).await.unwrap();
+    assert_eq!(login.auth_context.auth_time, Some(Timestamp::from_second(1_798_267_845).unwrap()));
     assert!(u.rows.lock().unwrap()[0].email_verified);
 }
 
@@ -356,9 +418,9 @@ async fn a3_no_auto_provisioning_by_default_and_domain_enforced() {
 async fn a4_disabled_user_cannot_refresh() {
     let (a, u, _) = mk(None).await;
     a.register("u@x.io", PW, "u").await.unwrap();
-    let t = a.login("u@x.io", PW).await.unwrap();
+    let t = a.signin("u@x.io", PW).await.unwrap();
     u.set_active(0, false);
-    assert_eq!(code(a.login("u@x.io", PW).await), 403);
+    assert_eq!(code(a.signin("u@x.io", PW).await), 403);
     assert_eq!(code(a.refresh(&t.refresh_token).await), 403);
 }
 
@@ -367,7 +429,7 @@ async fn a5_concurrent_refresh_never_multiplies_sessions() {
     let (a, _, s) = mk(None).await;
     let a = Arc::new(a);
     a.register("u@x.io", PW, "u").await.unwrap();
-    let t = a.login("u@x.io", PW).await.unwrap().refresh_token;
+    let t = a.signin("u@x.io", PW).await.unwrap().refresh_token;
     let hs: Vec<_> = (0..10)
         .map(|_| {
             let (a, t) = (a.clone(), t.clone());
@@ -388,7 +450,7 @@ async fn a5_concurrent_refresh_never_multiplies_sessions() {
 async fn a6_reuse_kills_whole_family() {
     let (a, _, _) = mk(None).await;
     a.register("u@x.io", PW, "u").await.unwrap();
-    let stolen = a.login("u@x.io", PW).await.unwrap().refresh_token;
+    let stolen = a.signin("u@x.io", PW).await.unwrap().refresh_token;
     let atk = a.refresh(&stolen).await.unwrap();
     assert!(a.refresh(&stolen).await.is_err()); // korban memakai token lama
     assert!(a.refresh(&atk.refresh_token).await.is_err()); // sesi penyerang ikut mati
@@ -398,7 +460,7 @@ async fn a6_reuse_kills_whole_family() {
 async fn b1_refresh_token_never_reaches_store_in_plaintext() {
     let (a, _, s) = mk(None).await;
     a.register("u@x.io", PW, "u").await.unwrap();
-    let t = a.login("u@x.io", PW).await.unwrap();
+    let t = a.signin("u@x.io", PW).await.unwrap();
     assert!(!s.rows.lock().unwrap().contains_key(&t.refresh_token));
 }
 
@@ -415,15 +477,15 @@ async fn a7_no_user_enumeration() {
     for e in ["ada@x.io", "none@x.io"] {
         let s = Instant::now();
         for _ in 0..10 {
-            assert_eq!(code(a.login(e, "bad-password").await), 401);
+            assert_eq!(code(a.signin(e, "bad-password").await), 401);
         }
         avg.push(s.elapsed() / 10);
     }
     println!("TIMING ada={:?} tidak_ada={:?}", avg[0], avg[1]);
     // sebelum perbaikan: user tak dikenal ~10x+ lebih cepat. Toleransi longgar agar tidak flaky.
     assert!(avg[1] * 3 > avg[0], "user tak dikenal terlalu cepat dibanding user terdaftar");
-    assert_eq!(code(a.login("off@x.io", "bad-password").await), 401); // nonaktif + password salah
-    assert_eq!(code(a.login("off@x.io", PW).await), 403); // hanya pemegang password benar yang tahu
+    assert_eq!(code(a.signin("off@x.io", "bad-password").await), 401); // nonaktif + password salah
+    assert_eq!(code(a.signin("off@x.io", PW).await), 403); // hanya pemegang password benar yang tahu
 }
 
 #[tokio::test]
@@ -432,7 +494,7 @@ async fn a8_empty_and_weak_passwords_rejected() {
     assert_eq!(code(a.register("u@x.io", "", "u").await), 400);
     assert_eq!(code(a.register("u@x.io", "short", "u").await), 400);
     a.register("u@x.io", PW, "u").await.unwrap();
-    assert_eq!(code(a.login("u@x.io", "").await), 400);
+    assert_eq!(code(a.signin("u@x.io", "").await), 400);
 }
 
 #[tokio::test]
@@ -467,7 +529,7 @@ async fn b4_email_case_does_not_create_duplicate_account() {
     a.register("user@x.io", PW, "u").await.unwrap();
     assert!(matches!(a.register("User@X.io", PW, "u").await, Ok(Registration::AwaitingVerification { .. })));
     assert_eq!(u.len(), 1);
-    assert!(a.login("USER@x.io", PW).await.is_ok());
+    assert!(a.signin("USER@x.io", PW).await.is_ok());
 }
 
 // ── OIDC: JWKS, PKCE, state, nonce ──────────────────────────────────────────
@@ -542,8 +604,8 @@ async fn safe_state_nonce_and_sso_password_login() {
     let bad_nonce = OidcSession { nonce: "WRONG".into(), ..session() };
     assert_eq!(code(a.oidc_callback("code", "S", &bad_nonce).await), 401);
     a.oidc_callback("code", "S", &session()).await.unwrap();
-    assert_eq!(code(a.login("v@corp.id", "").await), 400);
-    assert_eq!(code(a.login("v@corp.id", PW).await), 401); // user SSO tidak punya password
+    assert_eq!(code(a.signin("v@corp.id", "").await), 400);
+    assert_eq!(code(a.signin("v@corp.id", PW).await), 401); // user SSO tidak punya password
 }
 
 // ── JWT: kontrol yang harus tetap aman ──────────────────────────────────────
@@ -552,10 +614,16 @@ async fn safe_state_nonce_and_sso_password_login() {
 async fn safe_jwt_controls() {
     use jsonwebtoken::*;
     let (a, _, _) = mk(None).await;
-    let now = Utc::now().timestamp();
-    let ok = serde_json::json!({"sub":1,"email":"e","iss":"argus-test","jti":"j","aud":"app-a","iat":now,"exp":now+600});
+    let now = Timestamp::now().as_second();
+    let ok = serde_json::json!({"sub":1,"email":"e","iss":"argus-test","jti":"j","sid":"s","aud":"app-a","iat":now,"exp":now+600});
     let rs = EncodingKey::from_rsa_pem(pair("app").private_pem.as_bytes()).unwrap();
-    let sign = |c: &serde_json::Value, k: &EncodingKey, al| encode(&Header::new(al), c, k).unwrap();
+    a.register("k@x.io", PW, "K").await.unwrap();
+    let real = decode_header(&a.signin("k@x.io", PW).await.unwrap().access_token).unwrap();
+    let sign = |c: &serde_json::Value, k: &EncodingKey, al| {
+        let mut h = Header::new(al);
+        (h.typ, h.kid) = (real.typ.clone(), real.kid.clone());
+        encode(&h, c, k).unwrap()
+    };
 
     assert!(a.verify_token(&sign(&ok, &rs, Algorithm::RS256)).is_ok());
 

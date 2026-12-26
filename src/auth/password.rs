@@ -1,30 +1,57 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 use tokio::{sync::Semaphore, task::spawn_blocking};
 
 use argon2::{
-    Argon2,
+    Argon2, Params,
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
 
+use super::config::PasswordPolicy;
 use crate::errors::error::ArgusErr;
 
-pub const MIN_PASSWORD_LEN: usize = 12;
 // Batas atas mencegah DoS lewat input raksasa ke Argon2.
 pub const MAX_PASSWORD_LEN: usize = 1024;
 /// Batas tunggu antrian Argon2; lewat ini request ditolak alih-alih menumpuk tanpa batas.
 const QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Validasi password untuk registrasi: panjang (karakter, bukan byte) dalam batas dan bukan
-/// password yang jelas lemah. Pengecekan password bocor (mis. HIBP) menjadi tanggung jawab konsumen.
-pub fn validate_new(password: &str) -> Result<(), ArgusErr> {
-    if password.chars().count() < MIN_PASSWORD_LEN
+/// Validasi password baru: panjang (karakter, bukan byte), pola lemah, daftar password umum, lalu
+/// data kebocoran bila dikonfigurasi. Cek jaringan terakhir, supaya hanya kandidat layak yang dicek.
+pub async fn validate_new(policy: &PasswordPolicy, password: &str) -> Result<(), ArgusErr> {
+    if password.chars().count() < policy.min_length
         || password.len() > MAX_PASSWORD_LEN
         || is_weak(password)
+        || is_common(password)
+    {
+        return Err(ArgusErr::BADREQUEST);
+    }
+    if let Some(checker) = &policy.breach_checker
+        && checker.is_breached(password).await?
     {
         return Err(ArgusErr::BADREQUEST);
     }
     Ok(())
+}
+
+/// Lihat `data/README.md` untuk asal daftarnya.
+fn is_common(password: &str) -> bool {
+    static LIST: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    LIST.get_or_init(|| include_str!("data/common_passwords.txt").lines().collect())
+        .contains(password.to_lowercase().as_str())
+}
+
+/// Hash dibuat dengan algoritma/parameter selain yang dipakai sekarang?
+pub fn needs_rehash(hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash) else { return false };
+    parsed.algorithm != argon2::ARGON2ID_IDENT
+        || parsed.version != Some(argon2::Version::default().into())
+        || Params::try_from(&parsed).map_or(true, |p| {
+            let d = Params::default();
+            (p.m_cost(), p.t_cost(), p.p_cost()) != (d.m_cost(), d.t_cost(), d.p_cost())
+        })
 }
 
 const COMMON_BASES: &[&str] = &[
@@ -37,7 +64,7 @@ const COMMON_BASES: &[&str] = &[
 /// (mis. `123456789012`, `abcdefghijkl`), dan password umum yang hanya ditambah angka/simbol di ujung.
 fn is_weak(password: &str) -> bool {
     let chars: Vec<char> = password.chars().collect();
-    let unique: std::collections::HashSet<char> = chars.iter().copied().collect();
+    let unique: HashSet<char> = chars.iter().copied().collect();
     if unique.len() < 4 {
         return true;
     }
@@ -153,17 +180,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weak_and_short_passwords_are_rejected() {
+    fn rehash_only_for_outdated_parameters() {
+        assert!(!needs_rehash(&hash("x").unwrap()));
+        assert!(!needs_rehash("") && !needs_rehash("rusak"));
+        let salt = SaltString::generate(&mut OsRng);
+        let old = |alg, m, t| {
+            Argon2::new(alg, argon2::Version::V0x13, Params::new(m, t, 1, None).unwrap())
+                .hash_password(b"x", &salt)
+                .unwrap()
+                .to_string()
+        };
+        assert!(needs_rehash(&old(argon2::Algorithm::Argon2id, 8192, 1)));
+        assert!(needs_rehash(&old(argon2::Algorithm::Argon2i, 19456, 2)));
+    }
+
+    #[tokio::test]
+    async fn length_policy_and_common_list() {
+        let strict = PasswordPolicy::default();
+        assert!(validate_new(&strict, "kuda-hijau-x92").await.is_err(), "14 karakter");
+        assert!(validate_new(&strict, "kuda-hijau-x921").await.is_ok(), "15 karakter");
+        // ada di daftar umum, lolos panjang dan pola
+        for common in ["1qaz2wsx3edc4rfv", "1QAZ2wsx3edc4rfv"] {
+            assert!(!is_weak(common));
+            assert!(validate_new(&strict, common).await.is_err(), "{common}");
+        }
+    }
+
+    #[tokio::test]
+    async fn weak_and_short_passwords_are_rejected() {
+        let policy = PasswordPolicy::default().with_min_length(12);
         for bad in [
             "", "short", "123456789012", "210987654321", "abcdefghijkl", "aaaaaaaaaaaa", "abababababab",
             "password1234", "Password123!", "qwertyuiop12", "😀😀😀", "😀😀😀😀😀😀😀😀😀😀😀😀",
         ] {
-            assert!(validate_new(bad).is_err(), "{bad:?} seharusnya ditolak");
+            assert!(validate_new(&policy, bad).await.is_err(), "{bad:?} seharusnya ditolak");
         }
         for ok in ["correct-horse-battery", "Tr0ub4dor&3-xkcd", "😀🚀🌈🔥🍀🎲🧩🔑🎸🍉🌙⭐", "kuda-hijau-melompat-92"] {
-            assert!(validate_new(ok).is_ok(), "{ok:?} seharusnya diterima");
+            assert!(validate_new(&policy, ok).await.is_ok(), "{ok:?} seharusnya diterima");
         }
-        assert!(validate_new(&"x1".repeat(600)).is_err(), "di atas 1024 byte");
+        assert!(validate_new(&policy, &"x1".repeat(600)).await.is_err(), "di atas 1024 byte");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

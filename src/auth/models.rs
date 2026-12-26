@@ -1,5 +1,7 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+
+use super::mfa::LoginOutcome;
 
 /// User yang sudah terautentikasi — dikembalikan oleh UserRepository.
 #[derive(Clone)]
@@ -17,7 +19,7 @@ pub struct AuthUser {
 
 /// Pasangan token yang diterbitkan setelah login atau refresh.
 pub struct TokenPair {
-    /// JWT RS256, short-lived.
+    /// JWT berumur pendek.
     pub access_token: String,
     /// Token opaque random 64 karakter, disimpan di TokenStore.
     pub refresh_token: String,
@@ -27,9 +29,29 @@ pub struct TokenPair {
 
 /// Hasil `oidc_callback`. Berisi token, jadi sengaja tanpa `Debug`/`Serialize`.
 pub struct SsoLogin {
-    pub tokens: TokenPair,
+    /// `MfaRequired` bila user memakai MFA; perlakukan sama seperti hasil `login`.
+    pub login: LoginOutcome,
     pub user_id: i64,
     pub outcome: SsoOutcome,
+    pub auth_context: SsoAuthContext,
+}
+
+/// Bagaimana user dibuktikan di IdP. Kosong bila IdP tidak melaporkannya (Google tidak).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsoAuthContext {
+    pub acr: Option<String>,
+    /// Metode autentikasi (RFC 8176), mis. `pwd`, `otp`, `mfa`.
+    pub amr: Vec<String>,
+    /// Kapan user terakhir benar-benar login di IdP.
+    pub auth_time: Option<Timestamp>,
+}
+
+/// Hasil `confirm_email_change`. Kirim pemberitahuan ke `old_email`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmailChanged {
+    pub user_id: i64,
+    pub old_email: String,
+    pub new_email: String,
 }
 
 /// Apa yang terjadi pada akun saat login SSO.
@@ -59,6 +81,8 @@ pub enum Registration {
     /// Email sudah terdaftar dan terverifikasi (atau akunnya nonaktif). Jangan beri tahu lewat respons HTTP; kirim email
     /// "seseorang mencoba mendaftar dengan alamat ini" ke `email`.
     AlreadyRegistered { email: String },
+    /// Batas email untuk alamat ini tercapai. Jangan kirim apa pun; respons HTTP tetap sama.
+    EmailThrottled { email: String },
 }
 
 impl std::fmt::Debug for Registration {
@@ -74,6 +98,7 @@ impl std::fmt::Debug for Registration {
                 .field("email", email)
                 .field("verification_token", &"<redacted>")
                 .finish(),
+            Self::EmailThrottled { email } => f.debug_struct("EmailThrottled").field("email", email).finish(),
             Self::AlreadyRegistered { email } => f.debug_struct("AlreadyRegistered").field("email", email).finish(),
         }
     }
@@ -86,10 +111,10 @@ pub struct StoredToken {
     /// Identitas sesi; semua token hasil rotasi dari satu login memakai family yang sama.
     pub family_id: String,
     /// Batas umur ABSOLUT sesi (family). Tidak bergeser saat token dirotasi.
-    pub family_expires_at: DateTime<Utc>,
+    pub family_expires_at: Timestamp,
     /// Hash SHA-256 dari refresh token.
     pub token: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     /// True jika token sudah dipakai/dicabut. Pemakaian ulang token revoked = indikasi pencurian.
     pub revoked: bool,
 }
@@ -102,6 +127,8 @@ pub struct Claims {
     pub email: String,
     /// Issuer — pihak yang menerbitkan token (`JwtConfig::issuer`).
     pub iss: String,
+    /// ID sesi (family refresh token), dipakai `verify_token_strict`. Bukan kredensial.
+    pub sid: String,
     /// ID unik token (untuk denylist/audit oleh konsumen).
     pub jti: String,
     /// Audience — identifier aplikasi yang menerbitkan token.
@@ -131,6 +158,7 @@ pub(super) struct OidcUser {
     pub fullname: String,
     /// Klaim `hd` Google Workspace (domain hosted), bila ada. Akun Google pribadi tidak punya.
     pub hosted_domain: Option<String>,
+    pub auth_context: SsoAuthContext,
 }
 
 // Debug dibuat manual: field sensitif tidak boleh ikut tercetak oleh `{:?}` / `tracing::debug!(?x)`.

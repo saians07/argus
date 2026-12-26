@@ -99,4 +99,41 @@ pub trait UserRepository: Send + Sync {
         user_id: i64,
         password_hash: &str,
     ) -> Result<bool, ArgusErr>;
+
+    /// Reset password: set `password_hash = new_hash` DAN `email_verified = true` dalam SATU
+    /// statement/transaksi, hanya jika `password_hash` saat ini masih `expected_hash` (boleh
+    /// kosong untuk akun SSO) dan akun aktif. Identitas SSO tidak disentuh.
+    /// `true` jika baris berubah. Pembanding `expected_hash` inilah yang membuat dua token reset
+    /// yang dipakai bersamaan tidak bisa sama-sama berhasil.
+    async fn reset_password(
+        &self,
+        user_id: i64,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> Result<bool, ArgusErr>;
+
+    /// Seperti `reset_password` (bersyarat pada `expected_hash` dan akun aktif), tetapi status
+    /// verifikasi email TIDAK berubah. Dipakai untuk ganti password dan rehash saat login.
+    async fn replace_password_hash(
+        &self,
+        user_id: i64,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> Result<bool, ArgusErr>;
+
+    /// Ganti email dan set `email_verified = true` dalam SATU statement/transaksi, hanya jika email
+    /// saat ini masih `expected_email` dan akun aktif. Email baru yang sudah dipakai akun lain
+    /// harus menjadi error. `true` jika baris berubah.
+    async fn change_email(
+        &self,
+        user_id: i64,
+        expected_email: &str,
+        new_email: &str,
+    ) -> Result<bool, ArgusErr>;
+
+    /// Orangnya keluar: dalam SATU transaksi set `is_active = false` dan kosongkan `password_hash`,
+    /// lalu cabut sesi dan hapus faktor MFA bila berada di database yang sama. Baris user dan
+    /// identitas SSO TIDAK dihapus, supaya akun SSO-nya tetap ditolak. Idempoten: `true` selama
+    /// user ada.
+    async fn offboard(&self, user_id: i64) -> Result<bool, ArgusErr>;
 }

@@ -170,7 +170,7 @@ Makro `_with_ids` memotong `id` menjadi 8 karakter pertama dan menyertakannya di
 ### 4.5 Keputusan Desain
 
 - `tracing` dipilih karena mendukung level filtering per-target, yang berguna saat banyak sistem memakai Argus secara bersamaan dan hanya ingin menyaring log dari target tertentu.
-- `chrono::Local` dipakai untuk timestamp agar jam yang tercetak sesuai timezone mesin, bukan UTC.
+- `jiff::ZonedDateTime::now()` dipakai untuk timestamp agar jam yang tercetak sesuai timezone mesin, bukan UTC.
 
 ---
 
@@ -215,7 +215,7 @@ activate_worker(worker)
        factory dipanggil ulang setiap kali worker restart
          │
          └─ WorkerBuilder::new(<nama tipe>)
-              .backend(CronScheduler::new(schedule))
+              .backend(CronScheduler::new(schedule).with_timezone(UTC))
               .build(|_tick| worker.clone().execute())
 
 start(self)
@@ -259,11 +259,11 @@ Jika `execute()` mengembalikan `Err`, error tersebut dicatat oleh apalis secara 
 | `serde` | 1.0.229 | `errors` | `Deserialize` pada `ArgusErr` |
 | `async-trait` | 0.1.92 | `schedulers` | Async method dalam trait (Rust belum fully stable untuk semua kasus tanpa makro ini) |
 | `apalis` | 1.3.0 | `schedulers` | Job queue dan monitor; dipilih karena mendukung retry dan durable storage untuk pertumbuhan ke depan |
-| `apalis-cron` | 1.3.0 | `schedulers` | Backend cron untuk apalis |
-| `cron` | 0.17 | `schedulers` | Parsing ekspresi cron; versi ini dipakai oleh apalis-cron secara internal |
+| `apalis-cron` | 1.5 | `schedulers` | Backend cron untuk apalis, memakai fitur `jiff` tanpa default features agar tidak menarik `chrono` |
+| `jiff-cron` | 0.3 | `schedulers` | Parsing ekspresi cron; versi ini dipakai oleh apalis-cron secara internal |
 | `tracing` | 0.1.44 | `logs`, crate root | Structured logging |
 | `tracing-subscriber` | 0.3.23 | `logs` | Konfigurasi format dan output log |
-| `chrono` | 0.4.45 | `logs` | Timestamp lokal untuk format log |
+| `jiff` | 1.1 | `logs`, `auth` | Timestamp lokal untuk log, dan waktu kedaluwarsa di `auth`. Menggantikan `chrono` yang tidak lagi dirawat |
 
 ---
 

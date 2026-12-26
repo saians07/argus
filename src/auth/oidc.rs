@@ -14,7 +14,7 @@ use openidconnect::{
 
 use super::{
     config::OidcConfig,
-    models::{OidcSession, OidcUser},
+    models::{OidcSession, OidcUser, SsoAuthContext},
 };
 use crate::errors::error::ArgusErr;
 
@@ -246,6 +246,11 @@ fn extract_user(claims: &openidconnect::core::CoreIdTokenClaims, hosted_domain: 
         email_verified: claims.email_verified().unwrap_or(false),
         fullname,
         hosted_domain,
+        auth_context: SsoAuthContext {
+            acr: claims.auth_context_ref().map(|a| a.as_str().to_owned()),
+            amr: claims.auth_method_refs().into_iter().flatten().map(|a| a.as_str().to_owned()).collect(),
+            auth_time: claims.auth_time().and_then(|t| jiff::Timestamp::from_second(t.timestamp()).ok()),
+        },
     }
 }
 

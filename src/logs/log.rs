@@ -9,11 +9,11 @@ use tracing_subscriber::{
     util::SubscriberInitExt,
 };
 
-struct ChronoLocalTimer;
+struct LocalTimer;
 
-impl time::FormatTime for ChronoLocalTimer {
+impl time::FormatTime for LocalTimer {
     fn format_time(&self, w: &mut format::Writer<'_>) -> std::fmt::Result {
-        write!(w, "{}", chrono::Local::now().format("%H:%M:%S%.3f"))
+        write!(w, "{}", jiff::ZonedDateTime::now().strftime("%H:%M:%S%.3f"))
     }
 }
 
@@ -28,7 +28,7 @@ pub fn start_tracing(query: &str) {
             layer()
                 .with_target(true)
                 .with_thread_ids(true)
-                .with_timer(ChronoLocalTimer)
+                .with_timer(LocalTimer)
                 .with_test_writer()
                 .compact(),
         )
@@ -45,21 +45,21 @@ macro_rules! log_info {
 #[macro_export]
 macro_rules! log_warn {
     ($($arg:tt)*) => {
-        tracing::warn!("{}", format!($($arg)*))
+        $crate::tracing::warn!("{}", format!($($arg)*))
     };
 }
 
 #[macro_export]
 macro_rules! log_debug {
     ($($arg:tt)*) => {
-        tracing::debug!("{}", format!($($arg)*))
+        $crate::tracing::debug!("{}", format!($($arg)*))
     };
 }
 
 #[macro_export]
 macro_rules! log_error {
     ($($arg:tt)*) => {
-        tracing::error!("{}", format!($($arg)*))
+        $crate::tracing::error!("{}", format!($($arg)*))
     };
 }
 
@@ -98,6 +98,14 @@ macro_rules! log_error_with_ids {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamp_is_local_time_with_milliseconds() {
+        let mut out = String::new();
+        time::FormatTime::format_time(&LocalTimer, &mut format::Writer::new(&mut out)).unwrap();
+        let shape: String = out.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+        assert_eq!(shape, "00:00:00.000", "{out}");
+    }
 
     #[test]
     fn check_query() {
