@@ -11,7 +11,7 @@ mod jwt;
 mod oidc;
 mod password;
 
-pub use authenticator::ArgusAuth;
+pub use authenticator::{ArgusAuth, normalize_email};
 pub use breach::{BreachedPasswordChecker, HibpChecker};
 pub use config::{AuthConfig, JwtAlgorithm, JwtConfig, OidcConfig, PasswordPolicy, VerificationKey};
 pub use mfa::{

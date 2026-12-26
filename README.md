@@ -184,6 +184,9 @@ use argus::errors::error::ArgusErr;
 use async_trait::async_trait;
 use jiff::Timestamp;
 
+// WAJIB: link_identity, claim_unverified_with_identity, verify_email_with_password, reset_password,
+// change_password, change_email, dan offboard mencabut semua sesi user di transaksi yang SAMA.
+// Kalau terpisah, gagal di tengah jalan membuat password berganti tetapi sesi pencuri tetap hidup.
 #[async_trait]
 impl UserRepository for MyUserRepo {
     async fn find_by_id(&self, id: i64) -> Result<Option<AuthUser>, ArgusErr> { todo!() }
@@ -208,9 +211,13 @@ impl UserRepository for MyUserRepo {
     //   WHERE id = $1 AND password_hash = $2 AND is_active. true = ada baris yang berubah.
     async fn reset_password(&self, user_id: i64, expected_hash: &str, new_hash: &str) -> Result<bool, ArgusErr> { todo!() }
     // Sama seperti reset_password, tetapi email_verified tidak berubah.
+    async fn change_password(&self, user_id: i64, expected_hash: &str, new_hash: &str) -> Result<bool, ArgusErr> { todo!() }
+    // Rehash password yang SAMA saat login: bersyarat seperti di atas, tetapi sesi JANGAN dicabut.
     async fn replace_password_hash(&self, user_id: i64, expected_hash: &str, new_hash: &str) -> Result<bool, ArgusErr> { todo!() }
-    // Atomik: UPDATE users SET email = $3, email_verified = true WHERE id = $1 AND email = $2 AND is_active.
-    async fn change_email(&self, user_id: i64, expected_email: &str, new_email: &str) -> Result<bool, ArgusErr> { todo!() }
+    // Atomik: UPDATE users SET email = $4, email_verified = true
+    //   WHERE id = $1 AND email = $2 AND password_hash = $3 AND is_active.
+    // Di transaksi yang sama hapus semua identitas SSO user: itu milik pemegang email lama.
+    async fn change_email(&self, user_id: i64, expected_email: &str, expected_hash: &str, new_email: &str) -> Result<bool, ArgusErr> { todo!() }
     // Satu transaksi: is_active = false, password_hash kosong, sesi dan faktor MFA dihapus.
     // Baris user dan identitas SSO JANGAN dihapus. true = user ada.
     async fn offboard(&self, user_id: i64) -> Result<bool, ArgusErr> { todo!() }
@@ -295,7 +302,7 @@ let claims = auth.confirm_action(&tokens.access_token, "password-saat-ini", Some
 let tokens = auth.refresh(&tokens.refresh_token).await?; // rotasi
 let tokens = auth.change_password(&tokens.access_token, "password-saat-ini", "new-correct-horse", Some(&proof)).await?; // password + MFA bila aktif; sesi lain dicabut
 if let Some(token) = auth.request_email_change(&tokens.access_token, "password-saat-ini", "baru@example.com", Some(&proof)).await? { /* kirim ke alamat BARU */ }
-let changed = auth.confirm_email_change(&token_dari_tautan).await?; // beri tahu changed.old_email
+let changed = auth.confirm_email_change(&tokens.access_token, &token_dari_tautan).await?; // sesi yang sama dengan pemintanya; SSO dilepas; beri tahu changed.old_email
 auth.logout(&tokens.refresh_token).await?;               // cabut seluruh sesi (family)
 auth.revoke_all_sessions(user_id).await?;                // cabut semua sesi user
 auth.offboard_user(user_id).await?;                      // orang keluar: akun mati; password, sesi, dan MFA dihapus
@@ -329,14 +336,14 @@ Kebijakan akun SSO:
 
 **Keamanan bawaan:**
 - Password minimal 15 **karakter** (`PasswordPolicy::min_length`, 8–64; maks. 1024 byte). Pola lemah dan ±10.000 password paling umum ditolak. Cek kebocoran lewat `HibpChecker` (hanya 5 karakter awal hash SHA-1 yang dikirim) atau implementasi `BreachedPasswordChecker` sendiri; bila layanannya mati, password baru ditolak sementara (503) kecuali `with_fail_open(true)`.
-- **Rate limiting bawaan** (`RateLimits`): login 10 percobaan per 15 menit per akun; di atas 10 per hari, kelebihannya dihitung ke batas 100 per tahun tanpa login sukses (login biasa hanya meninggalkan baris berumur sehari di database), email 1 per menit dan 5 per hari per alamat, `throttle_client` 100 per 15 menit per IP. Jawaban 429 sama untuk email terdaftar maupun tidak. Konsekuensinya, penyerang bisa mengunci login password suatu akun; pemiliknya membuka kunci lewat reset password, dan SSO tidak terpengaruh. Konfirmasi ulang oleh user yang sudah login (`confirm_action`, ganti password/email, pengelolaan MFA) memakai hitungan terpisah, jadi tidak ikut terkunci. Konfirmasi dan kode TOTP dibatasi 10 per 15 menit dan 100 per tahun, dan kuncinya dibuka oleh reset password paling banyak 3 kali setahun. **Ban per IP** (`client_ban`): percobaan ke-300 dalam jendela itu mem-ban IP selama 1 hari, lalu 7 hari, lalu permanen; buka dengan `unban_client`. IPv6 dihitung per /64. Ambil IP dari proxy tepercaya, bukan `X-Forwarded-For` mentah. `in_memory()` hilang saat restart dan tidak dibagi antar instance: untuk produksi pakai `IrisRateLimiter`.
+- **Rate limiting bawaan** (`RateLimits`): login 10 percobaan per 15 menit per akun; di atas 10 per hari, kelebihannya dihitung ke batas 100 per tahun tanpa login sukses (login biasa hanya meninggalkan baris berumur sehari di database), email 1 per menit dan 5 per hari per kotak masuk (`a+1@` dan `a@` dihitung sama, juga untuk akun baru), `throttle_client` 100 per 15 menit per IP. Jawaban 429 sama untuk email terdaftar maupun tidak. Konsekuensinya, penyerang bisa mengunci login password suatu akun; pemiliknya membuka kunci lewat reset password, dan SSO tidak terpengaruh. Konfirmasi ulang oleh user yang sudah login (`confirm_action`, ganti password/email, pengelolaan MFA) memakai hitungan terpisah, jadi tidak ikut terkunci. Konfirmasi dan kode TOTP dibatasi 10 per 15 menit dan 100 per tahun, dan kuncinya dibuka oleh reset password paling banyak 3 kali setahun. **Ban per IP** (`client_ban`): percobaan ke-300 dalam jendela itu mem-ban IP selama 1 hari, lalu 7 hari, lalu permanen; buka dengan `unban_client`. IPv6 dihitung per /64. Ambil IP dari proxy tepercaya, bukan `X-Forwarded-For` mentah. `in_memory()` hilang saat restart dan tidak dibagi antar instance: untuk produksi pakai `IrisRateLimiter`.
 - **Log keamanan** di target tracing `argus::security` (login sukses/gagal, throttle, reuse token, reset, ganti password/email, SSO), hanya dengan id user. Penyimpanan dan alert di sisi aplikasi.
 - Hash dengan parameter Argon2 lama diperbarui otomatis saat login sukses. Hash bermemori di bawah 7 MiB selalu diperbarui. Memori dan biaya totalnya tidak pernah diturunkan.
 - Argon2id dijalankan di `spawn_blocking` dengan batas konkurensi yang tetap berlaku walau request dibatalkan (permit dipegang closure), dan batas tunggu antrian 10 detik yang menghasilkan `503 UNAVAILABLE`; login tidak membocorkan keberadaan/status akun tanpa password yang benar; hash rusak di storage = 401.
 - **Verifikasi email** dengan token JWT bertanda tangan (tanpa tabel tambahan, audience khusus sehingga tidak tertukar dengan access token, tanpa leeway). `register` tidak pernah error untuk email yang sudah ada, dan `login` menjawab 401 untuk akun yang belum terverifikasi, sehingga daftar-lalu-login tidak membocorkan email mana yang terdaftar. Syaratnya: `require_verified_email = true`, respons HTTP identik untuk semua varian `Registration`, dan pengiriman email dilakukan di background. Dengan `require_verified_email = false`, enumerasi lewat daftar-lalu-login **tidak bisa dicegah**. Sisa selisih waktu di dalam `register` hanya satu INSERT.
 - **Squatting tanpa SSO:** pemilik email cukup mendaftar lagi (atau minta kirim ulang), lalu menetapkan password-nya sendiri di `verify_email`. Password pendaftar pertama tertimpa dan sesinya dicabut. Nama (`fullname`) dari pendaftar pertama tetap tersimpan, dan bila `require_verified_email = false` data aplikasi buatannya juga, jadi bersihkan setelah `verify_email`. Argus tidak mengirim email; konsumen yang mengirim `verification_token`. Untuk user lama (`email_verified = false`), set terverifikasi sebelum mengaktifkan `require_verified_email`.
 - **Reset password** dengan token JWT berlaku 30 menit (audience khusus, tanpa tabel tambahan). Token terikat ke password saat itu, jadi mati begitu password berubah: sekali pakai, dan token lain yang beredar ikut mati. Reset mencabut semua sesi, menandai email terverifikasi, dan membiarkan identitas SSO tertaut. Kirim email pemberitahuan setelah reset berhasil. Aplikasi yang mewajibkan SSO (login password tidak boleh) jangan membuka endpoint reset.
-- Email dinormalisasi (trim + lowercase) dan divalidasi bentuknya; nama maks. 200 karakter tanpa karakter kontrol.
+- Email dinormalisasi (trim + lowercase) dan divalidasi bentuknya, dan harus ASCII (domain internasional dalam punycode), karena huruf Unicode yang mirip bisa menyatu dengan alamat orang lain. Kirim token ke hasil `normalize_email`, bukan ke input mentah; nama maks. 200 karakter tanpa karakter kontrol.
 - Refresh token disimpan sebagai hash SHA-256, dikonsumsi atomik, dan **pemakaian ulang token lama mencabut seluruh sesi** (family). Klien yang mengirim refresh ganda paralel akan kehilangan sesinya.
 - Sesi punya **umur absolut** (`session_max_lifetime`) yang tidak bergeser saat rotasi.
 - Logout/revoke yang berjalan bersamaan dengan refresh tidak bisa kalah: `consume` menolak family yang dicabut, dan Argus memeriksa tombstone lagi setelah `consume` dan setelah `store()`. Pemakaian ulang token dicatat (`tracing::warn!` dengan `user_id`).
@@ -547,8 +554,9 @@ async fn forgot_password(
     Json(b): Json<ForgotBody>,
 ) -> Result<&'static str, ApiError> {
     app.auth.throttle_client(&client_ip(&app, peer, &headers)).await?;
-    if let Some(token) = app.auth.request_password_reset(&b.email).await? {
-        send_in_background(b.email, "Reset password", format!("https://app.corp.id/reset#{token}"));
+    let email = normalize_email(&b.email)?; // kirim ke alamat ini, jangan ke input mentah
+    if let Some(token) = app.auth.request_password_reset(&email).await? {
+        send_in_background(email, "Reset password", format!("https://app.corp.id/reset#{token}"));
     }
     Ok("Jika email terdaftar, tautan sudah dikirim.") // selalu sama
 }
@@ -783,15 +791,17 @@ async fn change_password(State(app): State<App>, headers: HeaderMap, Json(b): Js
 #[derive(serde::Deserialize)]
 struct ChangeEmailBody { new_email: String, confirm: ConfirmBody }
 
-/// Tautan dikirim ke alamat BARU dan mati bila sesi ini berakhir, jadi minta user tidak logout dulu.
+/// Tautan dikirim ke alamat BARU dan hanya berlaku untuk sesi ini: minta user membukanya di browser
+/// yang sama tanpa logout. Setelah berganti, tautan SSO lama dilepas.
 /// Respons sama walau alamatnya sudah dipakai.
 async fn change_email(State(app): State<App>, headers: HeaderMap, Json(b): Json<ChangeEmailBody>) -> Result<&'static str, ApiError> {
+    let new_email = normalize_email(&b.new_email)?;
     let token = app
         .auth
-        .request_email_change(bearer(&headers)?, &b.confirm.password, &b.new_email, b.confirm.mfa.as_ref())
+        .request_email_change(bearer(&headers)?, &b.confirm.password, &new_email, b.confirm.mfa.as_ref())
         .await?;
     if let Some(token) = token {
-        send_in_background(b.new_email, "Konfirmasi email baru", format!("https://app.corp.id/email#{token}"));
+        send_in_background(new_email, "Konfirmasi email baru", format!("https://app.corp.id/email#{token}"));
     }
     Ok("Periksa kotak masuk alamat baru Anda.")
 }
@@ -887,7 +897,9 @@ async fn unban(State(app): State<App>, headers: HeaderMap, Path(ip): Path<IpAddr
 
 ### Langkah 9: Pemberitahuan ke user
 
-Email ini adalah satu-satunya tanda bagi pemilik sah bila akunnya sedang diambil alih. Kirim setelah `reset_password`, `change_password`, `finish_totp_enrollment`, `finish_passkey_enrollment`, `remove_mfa_factor`, dan `confirm_email_change`. Untuk ganti email, kirim ke alamat **lama**:
+Email ini adalah satu-satunya tanda bagi pemilik sah bila akunnya sedang diambil alih. Kirim setelah `reset_password`, `change_password`, `finish_totp_enrollment`, `finish_passkey_enrollment`, `remove_mfa_factor`, dan `confirm_email_change`. Untuk ganti email, kirim ke alamat **lama**.
+
+Halaman tautan ganti email harus mengirim access token dari sesi yang memintanya. Tanpa syarat itu, seseorang bisa mengirim tautan dari akunnya sendiri ke orang lain, lalu tetap memegang akses SSO ke akun yang dipakai korban:
 
 ```rust
 async fn confirm_email_change(
@@ -897,7 +909,7 @@ async fn confirm_email_change(
     Json(token): Json<String>,
 ) -> Result<StatusCode, ApiError> {
     app.auth.throttle_client(&client_ip(&app, peer, &headers)).await?;
-    let changed = app.auth.confirm_email_change(&token).await?;
+    let changed = app.auth.confirm_email_change(bearer(&headers)?, &token).await?;
     send_in_background(changed.old_email, "Email akun diganti", "Bukan Anda? Hubungi kami segera.".into());
     Ok(StatusCode::NO_CONTENT)
 }

@@ -221,6 +221,8 @@ struct ChallengeBody {
 #[derive(Serialize, Deserialize)]
 struct EnrollBody<T> {
     pwf: String,
+    /// Pendaftaran ini dimulai dengan bukti MFA. Tanpa bukti, ia hanya sah selama belum ada faktor.
+    with_mfa: bool,
     state: T,
 }
 
@@ -568,12 +570,12 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         mfa: Option<&MfaProof>,
     ) -> Result<TotpEnrollment, ArgusErr> {
         let m = self.mfa()?;
-        let (user, _) = self.authorize_enrollment(access_token, password, mfa).await?;
+        let (user, _, with_mfa) = self.authorize_enrollment(access_token, password, mfa).await?;
         let secret: [u8; 20] = rand::rng().random();
         let totp = m.totp(secret.to_vec(), &user.email)?;
         let state = STANDARD.encode(secret);
         Ok(TotpEnrollment {
-            token: m.seal(&self.purpose(&format!("enroll-totp\n{}", user.id)), EnrollBody { pwf: sha256_hex(&user.password_hash), state })?,
+            token: m.seal(&self.purpose(&format!("enroll-totp\n{}", user.id)), EnrollBody { pwf: sha256_hex(&user.password_hash), with_mfa, state })?,
             secret: totp.secret().to_base32(),
             otpauth_url: totp.to_url().map_err(|e| ArgusErr::operation("Failed to build otpauth URL", e))?,
         })
@@ -590,13 +592,13 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         name: &str,
     ) -> Result<MfaEnrolled, ArgusErr> {
         let m = self.mfa()?;
-        let (_, user) = self.strict(access_token).await?;
+        let (claims, user) = self.strict(access_token).await?;
         let opened: Sealed<EnrollBody<String>> = m.open(&self.purpose(&format!("enroll-totp\n{}", user.id)), token)?;
         let secret = STANDARD.decode(&opened.body.state).map_err(|_| ArgusErr::UNAUTHENTICATED)?;
         let last_step = m.totp(secret.clone(), &user.email)?.check_current(code.trim()).ok_or(ArgusErr::BADREQUEST)?;
         let data = TotpData { secret: m.encrypt(&totp_aad(user.id), &secret)?, last_step };
         let id = format!("totp_{}", random_string(24));
-        self.save_factor(&user, &opened.jti, &opened.body.pwf, MfaKind::Totp, id, name, json_string(&data)?).await
+        self.save_factor(&claims, &user, &opened, MfaKind::Totp, id, name, json_string(&data)?).await
     }
 
     /// Mulai mendaftarkan passkey. Syaratnya sama dengan `begin_totp_enrollment`.
@@ -608,7 +610,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
     ) -> Result<PasskeyEnrollment, ArgusErr> {
         let m = self.mfa()?;
         let w = m.webauthn()?;
-        let (user, records) = self.authorize_enrollment(access_token, password, mfa).await?;
+        let (user, records, with_mfa) = self.authorize_enrollment(access_token, password, mfa).await?;
         let existing = passkeys(&records)?.iter().map(|p| p.cred_id().clone()).collect();
         // Disimpan di perangkat user, dan harus tetap sama untuk satu user agar perangkat mengenali
         // akunnya. HMAC, bukan hash biasa: tanpa key-nya, id user tidak bisa ditebak dari handle.
@@ -618,7 +620,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             .start_passkey_registration(handle, &user.email, &user.fullname, Some(existing))
             .map_err(|e| ArgusErr::operation("Failed to start passkey registration", e))?;
         Ok(PasskeyEnrollment {
-            token: m.seal(&self.purpose(&format!("enroll-passkey\n{}", user.id)), EnrollBody { pwf: sha256_hex(&user.password_hash), state })?,
+            token: m.seal(&self.purpose(&format!("enroll-passkey\n{}", user.id)), EnrollBody { pwf: sha256_hex(&user.password_hash), with_mfa, state })?,
             options: to_value(&options)?,
         })
     }
@@ -634,7 +636,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         name: &str,
     ) -> Result<MfaEnrolled, ArgusErr> {
         let m = self.mfa()?;
-        let (_, user) = self.strict(access_token).await?;
+        let (claims, user) = self.strict(access_token).await?;
         let opened: Sealed<EnrollBody<PasskeyRegistration>> =
             m.open(&self.purpose(&format!("enroll-passkey\n{}", user.id)), token)?;
         let credential = RegisterPublicKeyCredential::deserialize(credential).map_err(|_| ArgusErr::BADREQUEST)?;
@@ -643,7 +645,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             ArgusErr::BADREQUEST
         })?;
         let id = passkey_id(&passkey);
-        self.save_factor(&user, &opened.jti, &opened.body.pwf, MfaKind::Passkey, id, name, json_string(&passkey)?).await
+        self.save_factor(&claims, &user, &opened, MfaKind::Passkey, id, name, json_string(&passkey)?).await
     }
 
     async fn authorize_enrollment(
@@ -651,22 +653,22 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         access_token: &str,
         password: &str,
         mfa: Option<&MfaProof>,
-    ) -> Result<(AuthUser, Vec<MfaRecord>), ArgusErr> {
-        let user = self.confirm(access_token, password, mfa).await?.user;
+    ) -> Result<(AuthUser, Vec<MfaRecord>, bool), ArgusErr> {
+        let Confirmed { user, with_mfa, .. } = self.confirm(access_token, password, mfa).await?;
         if !user.email_verified {
             return Err(ArgusErr::FORBIDDEN);
         }
         let records = self.mfa()?.store.list(user.id).await?;
         check_factor_count(&records)?;
-        Ok((user, records))
+        Ok((user, records, with_mfa))
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn save_factor(
+    async fn save_factor<T>(
         &self,
+        claims: &Claims,
         user: &AuthUser,
-        jti: &str,
-        pwf: &str,
+        opened: &Sealed<EnrollBody<T>>,
         kind: MfaKind,
         id: String,
         name: &str,
@@ -677,45 +679,59 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
             return Err(ArgusErr::BADREQUEST);
         }
-        if pwf != sha256_hex(&user.password_hash) || !self.consume_token(jti).await? {
+        let body = &opened.body;
+        if body.pwf != sha256_hex(&user.password_hash) || !self.consume_token(&opened.jti).await? {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
         let records = store.list(user.id).await?;
+        let first = !has_factor(&records);
+        if !first && !body.with_mfa {
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
         // Dicek lagi: beberapa pendaftaran bisa dimulai sebelum satu pun selesai.
         check_factor_count(&records)?;
-        // Kode pemulihan disimpan lebih dulu: kalau langkah berikutnya gagal, belum ada faktor yang
-        // aktif, dan pendaftaran ulang membuat kode baru.
-        let first = !has_factor(&records);
-        let recovery_codes = if first { self.store_recovery_codes(user.id, &records).await? } else { Vec::new() };
         store
             .insert(MfaRecord { id: id.clone(), user_id: user.id, kind, name: name.to_owned(), data, created_at: Timestamp::now() })
             .await?;
-
-        // Reset password atau offboarding yang berjalan bersamaan harus menang.
-        let current = self.users.find_by_id(user.id).await?;
-        if !current.is_some_and(|c| c.is_active && c.password_hash == user.password_hash) {
-            store.remove(user.id, &id).await?;
-            return Err(ArgusErr::UNAUTHENTICATED);
-        }
-        let session = if first {
-            match self.replace_sessions(user).await {
-                Ok(tokens) => Some(tokens),
-                Err(e) => {
-                    // User belum melihat kode pemulihannya, jadi faktornya jangan dibiarkan aktif.
-                    store.remove(user.id, &id).await?;
-                    return Err(e);
-                }
+        let (recovery_codes, session) = match self.activate_factor(claims, user, &id, first).await {
+            Ok(done) => done,
+            Err(e) => {
+                store.remove(user.id, &id).await?;
+                return Err(e);
             }
-        } else {
-            None
         };
         tracing::info!(target: "argus::security", event = "mfa_enrolled", user_id = user.id, kind = kind.as_str());
         Ok(MfaEnrolled { factor_id: id, recovery_codes, session })
     }
 
-    async fn replace_sessions(&self, user: &AuthUser) -> Result<TokenPair, ArgusErr> {
+    /// Dijalankan SETELAH faktor tersimpan, supaya perubahan yang berjalan bersamaan pasti terlihat
+    /// oleh salah satu pihak. `Err` = faktor harus dihapus lagi.
+    async fn activate_factor(
+        &self,
+        claims: &Claims,
+        user: &AuthUser,
+        id: &str,
+        first: bool,
+    ) -> Result<(Vec<String>, Option<TokenPair>), ArgusErr> {
+        // Reset password, offboarding, dan pencabutan sesi yang berjalan bersamaan harus menang.
+        let current = self.users.find_by_id(user.id).await?;
+        if !current.is_some_and(|c| c.is_active && c.password_hash == user.password_hash)
+            || !self.tokens.is_family_active(&claims.sid).await?
+        {
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
+        if !first {
+            return Ok((Vec::new(), None));
+        }
+        // Dua "faktor pertama" sekaligus: salah satunya bisa milik pencuri, jadi yang melihat faktor
+        // lain mundur. Kode pemulihan dibuat sesudah ini agar hanya pemenangnya yang menulisnya.
+        let records = self.mfa()?.store.list(user.id).await?;
+        if records.iter().any(|r| r.kind != MfaKind::RecoveryCode && r.id != id) {
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
+        let codes = self.store_recovery_codes(user.id, &records).await?;
         self.tokens.revoke_all_for_user(user.id).await?;
-        self.issue_tokens(user, None).await
+        Ok((codes, Some(self.issue_tokens(user, None).await?)))
     }
 
     async fn store_recovery_codes(&self, user_id: i64, records: &[MfaRecord]) -> Result<Vec<String>, ArgusErr> {

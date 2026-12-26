@@ -25,6 +25,14 @@ use crate::errors::error::ArgusErr;
 ///     // ...
 /// }
 /// ```
+///
+/// # Pencabutan sesi
+/// `link_identity`, `claim_unverified_with_identity`, `verify_email_with_password`,
+/// `reset_password`, `change_password`, `change_email`, dan `offboard` WAJIB mencabut semua sesi
+/// user (seperti `TokenStore::revoke_all_for_user`) dalam transaksi yang SAMA dengan perubahannya.
+/// Argus memanggil `revoke_all_for_user` lagi sesudahnya, tetapi itu tidak cukup: bila database
+/// gagal atau request dibatalkan di antaranya, kredensial sudah berganti sedangkan sesi pencuri
+/// tetap hidup, dan tokennya sudah hangus sehingga tidak bisa diulang.
 #[async_trait::async_trait]
 pub trait UserRepository: Send + Sync {
     async fn find_by_id(&self, id: i64) -> Result<Option<AuthUser>, ArgusErr>;
@@ -69,6 +77,7 @@ pub trait UserRepository: Send + Sync {
     /// Dalam transaksi yang SAMA wajib mengosongkan `password_hash`: akun menjadi SSO-only.
     /// Tanpa ini, orang yang lebih dulu mendaftar dengan email korban (lalu korban mengeklik
     /// tautan verifikasi yang terkirim ke kotak masuknya) tetap memegang password yang sah.
+    /// Semua sesi user juga dicabut di transaksi itu (lihat "Pencabutan sesi" di atas).
     async fn link_identity(
         &self,
         user_id: i64,
@@ -79,7 +88,7 @@ pub trait UserRepository: Send + Sync {
     /// Ambil alih akun lokal yang emailnya BELUM terverifikasi, setelah pemiliknya terbukti
     /// lewat IdP (email_verified). Dalam SATU transaksi dan hanya jika akun masih belum
     /// terverifikasi: kosongkan `password_hash` (password lama tidak berlaku lagi), set
-    /// `email_verified = true`, dan tautkan identitas `(issuer, subject)`.
+    /// `email_verified = true`, tautkan identitas `(issuer, subject)`, dan cabut semua sesi.
     /// Wajib mengembalikan error jika akun sudah terverifikasi (mencegah takeover akun sah).
     async fn claim_unverified_with_identity(
         &self,
@@ -94,6 +103,7 @@ pub trait UserRepository: Send + Sync {
     /// Password lama wajib tertimpa: ia dibuat oleh pendaftar yang belum tentu pemilik email.
     /// `true` jika baris berubah; `false` jika tidak (sudah terverifikasi, nonaktif, atau tidak
     /// ada), tanpa mengubah apa pun. Inilah yang membuat token verifikasi sekali pakai.
+    /// Semua sesi dicabut di transaksi yang sama.
     async fn verify_email_with_password(
         &self,
         user_id: i64,
@@ -104,7 +114,7 @@ pub trait UserRepository: Send + Sync {
     /// statement/transaksi, hanya jika `password_hash` saat ini masih `expected_hash` (boleh
     /// kosong untuk akun SSO) dan akun aktif. Identitas SSO tidak disentuh.
     /// `true` jika baris berubah. Pembanding `expected_hash` inilah yang membuat dua token reset
-    /// yang dipakai bersamaan tidak bisa sama-sama berhasil.
+    /// yang dipakai bersamaan tidak bisa sama-sama berhasil. Semua sesi dicabut di transaksi yang sama.
     async fn reset_password(
         &self,
         user_id: i64,
@@ -112,8 +122,17 @@ pub trait UserRepository: Send + Sync {
         new_hash: &str,
     ) -> Result<bool, ArgusErr>;
 
-    /// Seperti `reset_password` (bersyarat pada `expected_hash` dan akun aktif), tetapi status
-    /// verifikasi email TIDAK berubah. Dipakai untuk ganti password dan rehash saat login.
+    /// Seperti `reset_password`, termasuk pencabutan semua sesi, tetapi status verifikasi email
+    /// TIDAK berubah.
+    async fn change_password(
+        &self,
+        user_id: i64,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> Result<bool, ArgusErr>;
+
+    /// Perbarui hash dari password yang SAMA (parameter Argon2 baru) saat login, bersyarat pada
+    /// `expected_hash` dan akun aktif. Sesi JANGAN dicabut: password-nya tidak berganti.
     async fn replace_password_hash(
         &self,
         user_id: i64,
@@ -121,13 +140,17 @@ pub trait UserRepository: Send + Sync {
         new_hash: &str,
     ) -> Result<bool, ArgusErr>;
 
-    /// Ganti email dan set `email_verified = true` dalam SATU statement/transaksi, hanya jika email
-    /// saat ini masih `expected_email` dan akun aktif. Email baru yang sudah dipakai akun lain
-    /// harus menjadi error. `true` jika baris berubah.
+    /// Ganti email dan set `email_verified = true`, hanya jika email saat ini masih
+    /// `expected_email`, `password_hash` masih `expected_hash`, dan akun aktif. Email baru yang sudah
+    /// dipakai akun lain harus menjadi error. `true` jika baris berubah.
+    ///
+    /// Dalam transaksi yang SAMA hapus semua identitas SSO user dan cabut semua sesinya. Identitas
+    /// itu milik pemegang email lama: bila dibiarkan, ia tetap bisa masuk ke akun ini lewat SSO.
     async fn change_email(
         &self,
         user_id: i64,
         expected_email: &str,
+        expected_hash: &str,
         new_email: &str,
     ) -> Result<bool, ArgusErr>;
 

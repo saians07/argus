@@ -210,8 +210,9 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         };
         let verification_token = self.sign_verification(user.id, &user.email)?;
         security_event("registered", Some(user.id));
-        // Akun baru selalu dikirimi token, walau batas tercapai: terjadi paling banyak sekali per akun.
-        Ok(Registration::Created { email, verification_token })
+        // Akunnya tetap dibuat; token bisa diminta lagi lewat `request_email_verification`. Tanpa
+        // batas di sini, `korban+1@`, `korban+2@`, dst. membanjiri satu kotak masuk.
+        Ok(if may_email { Registration::Created { email, verification_token } } else { Registration::EmailThrottled { email } })
     }
 
     fn sign_verification(&self, user_id: i64, email: &str) -> Result<String, ArgusErr> {
@@ -358,7 +359,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         password::validate_new(&self.password_policy, new).await?;
         let Confirmed { user, with_mfa, .. } = self.confirm(access_token, current, mfa).await?;
         let hash = password::hash_async(&self.password_limit, new.to_owned()).await?;
-        if !self.users.replace_password_hash(user.id, &user.password_hash, &hash).await? {
+        if !self.users.change_password(user.id, &user.password_hash, &hash).await? {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
         self.tokens.revoke_all_for_user(user.id).await?;
@@ -369,7 +370,8 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
 
     /// Mulai ganti email. Syaratnya sama dengan `confirm_action`: password, ditambah bukti MFA bila
     /// user memakainya. Kirim token ke ALAMAT BARU; email belum berubah sampai
-    /// `confirm_email_change`. Berlaku 30 menit, dan hanya selama sesi yang memintanya masih hidup.
+    /// `confirm_email_change`. Berlaku 30 menit, dan hanya untuk sesi yang memintanya. Beri tahu
+    /// user agar membuka tautannya di browser yang sama.
     ///
     /// `None` bila alamat sudah dipakai atau batas email tercapai. Beri respons yang sama untuk
     /// `Some` dan `None`, misalnya "periksa kotak masuk alamat baru Anda".
@@ -396,25 +398,27 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         Ok((may_email && !taken).then_some(token))
     }
 
-    /// Selesaikan ganti email dengan token dari alamat baru, lalu cabut SEMUA sesi. Beri tahu
-    /// `old_email`: itu satu-satunya sinyal bagi pemilik sah bila akunnya sedang diambil alih.
-    /// 401 bila token tidak valid, kedaluwarsa, sudah dipakai, password sudah berubah, alamat
-    /// keburu dipakai akun lain, atau sesi yang memintanya sudah berakhir (logout, dicabut, atau
-    /// diganti saat MFA diaktifkan).
-    pub async fn confirm_email_change(&self, token: &str) -> Result<EmailChanged, ArgusErr> {
+    /// Selesaikan ganti email dengan token dari alamat baru, lalu cabut SEMUA sesi dan lepas semua
+    /// identitas SSO. Password dan MFA tetap. Beri tahu `old_email`: itu satu-satunya sinyal bagi
+    /// pemilik sah bila akunnya sedang diambil alih.
+    ///
+    /// `access_token` harus dari sesi yang MEMINTA perubahan ini. Jadi pemilik alamat baru yang
+    /// sekadar mengeklik tautan kiriman orang lain tidak memasang alamatnya di akun orang itu.
+    ///
+    /// 401 bila token tidak valid, kedaluwarsa, sudah dipakai, berasal dari sesi lain, password
+    /// sudah berubah, alamat keburu dipakai akun lain, atau sesinya sudah berakhir. 403 bila akun
+    /// nonaktif.
+    pub async fn confirm_email_change(&self, access_token: &str, token: &str) -> Result<EmailChanged, ArgusErr> {
+        let (session, user) = self.strict(access_token).await?;
         let claims = self.jwt.verify_email_token(EmailTokenPurpose::EmailChange, token)?;
-        let user = self.users.find_by_id(claims.sub).await?.ok_or(ArgusErr::UNAUTHENTICATED)?;
-        if !user.is_active || claims.pwf != Some(email_change_fingerprint(&user)) {
+        if claims.sub != user.id || claims.sid.as_ref() != Some(&session.sid) {
+            security_event("email_change_from_other_session", Some(user.id));
             return Err(ArgusErr::UNAUTHENTICATED);
         }
-        // Tanpa ini, permintaan milik pencuri tetap bisa diselesaikan setelah pemilik akun
-        // mengeluarkannya.
-        let sid = claims.sid.as_deref().ok_or(ArgusErr::UNAUTHENTICATED)?;
-        if !self.tokens.is_family_active(sid).await? {
-            security_event("email_change_from_ended_session", Some(user.id));
+        if claims.pwf != Some(email_change_fingerprint(&user)) {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
-        match self.users.change_email(user.id, &user.email, &claims.email).await {
+        match self.users.change_email(user.id, &user.email, &user.password_hash, &claims.email).await {
             Ok(true) => {}
             Ok(false) => return Err(ArgusErr::UNAUTHENTICATED),
             Err(e) => {
@@ -539,8 +543,9 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
 
     async fn may_send_email(&self, email: &str) -> Result<bool, ArgusErr> {
         let l = &self.rate_limits;
-        Ok(l.allows(l.email, &limit_key("email", email)).await?
-            && l.allows(l.email_daily, &limit_key("email-daily", email)).await?)
+        let mailbox = mailbox(email);
+        Ok(l.allows(l.email, &limit_key("email", &mailbox)).await?
+            && l.allows(l.email_daily, &limit_key("email-daily", &mailbox)).await?)
     }
 
     /// Login dengan email dan password. `MfaRequired` bila user memakai MFA: belum ada sesi sampai
@@ -932,9 +937,26 @@ pub(super) fn sha256_hex(s: &str) -> String {
 }
 
 /// Trim + lowercase, lalu pastikan bentuknya `local@domain.tld` tanpa spasi/karakter kontrol.
-fn normalize_email(email: &str) -> Result<String, ArgusErr> {
-    let e = email.trim().to_lowercase();
-    let ok = e.len() <= 254
+/// Kotak masuk di balik alamat, HANYA untuk kunci limiter: `a+1@x.io` dan `a@x.io` tiba di tempat
+/// yang sama. Titik diabaikan untuk Gmail.
+fn mailbox(email: &str) -> String {
+    let Some((local, domain)) = email.split_once('@') else { return email.to_owned() };
+    let base = local.split('+').next().filter(|b| !b.is_empty()).unwrap_or(local);
+    match domain {
+        "gmail.com" | "googlemail.com" => format!("{}@gmail.com", base.replace('.', "")),
+        _ => format!("{base}@{domain}"),
+    }
+}
+
+/// Bentuk alamat yang dipakai Argus: tanpa spasi di ujung dan huruf kecil. Kirim token ke hasil
+/// fungsi ini, bukan ke input mentah. 400 bila bentuknya tidak valid.
+///
+/// Hanya ASCII (domain internasional ditulis dalam punycode). Huruf seperti U+212A (tanda kelvin)
+/// menjadi `k` saat dikecilkan, sehingga dua alamat berbeda akan dianggap satu akun.
+pub fn normalize_email(email: &str) -> Result<String, ArgusErr> {
+    let e = email.trim().to_ascii_lowercase();
+    let ok = e.is_ascii()
+        && e.len() <= 254
         && !e.chars().any(|c| c.is_control() || c.is_whitespace())
         && matches!(e.split_once('@'), Some((l, d))
             if !l.is_empty()
@@ -1008,6 +1030,8 @@ mod tests {
         identities: Mutex<Vec<(String, String, i64)>>,
         /// perubahan yang "commit" tepat sebelum pembacaan ulang setelah store()
         on_find_by_id: Mutex<Option<fn(&mut AuthUser)>>,
+        /// perubahan yang "commit" tepat sebelum change_email
+        before_change_email: Mutex<Option<fn(&mut AuthUser)>>,
     }
 
     #[async_trait::async_trait]
@@ -1081,16 +1105,23 @@ mod tests {
             u.password_hash = new.into();
             Ok(true)
         }
-        async fn change_email(&self, user_id: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+        async fn change_password(&self, user_id: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+            self.replace_password_hash(user_id, expected, new).await
+        }
+        async fn change_email(&self, user_id: i64, expected: &str, hash: &str, new: &str) -> Result<bool, ArgusErr> {
             let mut users = self.users.lock().unwrap();
             if users.iter().any(|u| u.id != user_id && u.email.eq_ignore_ascii_case(new)) {
                 return Err(ArgusErr::operation_ori("UNIQUE"));
             }
-            let Some(u) = users.iter_mut().find(|u| u.id == user_id && u.is_active && u.email == expected) else {
+            if let Some(f) = self.before_change_email.lock().unwrap().take() {
+                users.iter_mut().filter(|u| u.id == user_id).for_each(f);
+            }
+            let Some(u) = users.iter_mut().find(|u| u.id == user_id && u.is_active && u.email == expected && u.password_hash == hash) else {
                 return Ok(false);
             };
             u.email = new.into();
             u.email_verified = true;
+            self.identities.lock().unwrap().retain(|(_, _, id)| *id != user_id);
             Ok(true)
         }
         async fn offboard(&self, user_id: i64) -> Result<bool, ArgusErr> {
@@ -1138,6 +1169,8 @@ mod tests {
         tombstones: Mutex<HashSet<String>>,
         /// false = meniru store yang `consume`-nya tidak mengecek family (kontrak dilanggar)
         lax_consume: std::sync::atomic::AtomicBool,
+        /// cabut family ini setelah lolos `is_family_active` sebanyak n kali
+        revoke_on_check: Mutex<Option<(String, u32)>>,
         down: std::sync::atomic::AtomicBool,
     }
 
@@ -1188,6 +1221,16 @@ mod tests {
         async fn is_family_active(&self, family_id: &str) -> Result<bool, ArgusErr> {
             if self.down.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(ArgusErr::operation_ori("database mati"));
+            }
+            let due = {
+                let mut r = self.revoke_on_check.lock().unwrap();
+                match r.as_mut() {
+                    Some((_, n)) if *n > 0 => { *n -= 1; None }
+                    _ => r.take(),
+                }
+            };
+            if let Some((sid, _)) = due {
+                self.revoke_family(&sid).await?;
             }
             let known = self.tokens.lock().unwrap().values().any(|t| t.family_id == family_id && t.family_expires_at > Timestamp::now());
             Ok(known && !self.tombstones.lock().unwrap().contains(family_id))
@@ -2115,14 +2158,17 @@ mod tests {
         let t2 = a.request_email_change(&session.access_token, PW, "other@x.io", None).await.unwrap().unwrap();
         let reset = a.request_password_reset("old@x.io").await.unwrap().unwrap();
         assert!(a.signin("old@x.io", PW).await.is_ok(), "belum berubah sebelum dikonfirmasi");
-        assert_eq!(code(a.confirm_email_change(&reset).await), 401, "token kegunaan lain");
+        assert_eq!(code(a.confirm_email_change(&session.access_token, &reset).await), 401, "token kegunaan lain");
 
-        let done = a.confirm_email_change(&t1).await.unwrap();
+        let done = a.confirm_email_change(&session.access_token, &t1).await.unwrap();
         assert_eq!(done, EmailChanged { user_id: id, old_email: "old@x.io".into(), new_email: "new@x.io".into() });
         assert_eq!(code(a.refresh(&session.refresh_token).await), 401);
         assert!(a.signin("new@x.io", PW).await.is_ok());
-        for t in [&t1, &t2] {
-            assert_eq!(code(a.confirm_email_change(t).await), 401, "token lain ikut mati");
+        let fresh = a.signin("new@x.io", PW).await.unwrap();
+        for at in [&session.access_token, &fresh.access_token] {
+            for t in [&t1, &t2] {
+                assert_eq!(code(a.confirm_email_change(at, t).await), 401, "token lain ikut mati");
+            }
         }
         assert_eq!(code(a.reset_password(&reset, NEW_PW).await), 401, "reset ke alamat lama ikut mati");
 
@@ -2130,23 +2176,89 @@ mod tests {
         // sesi yang memintanya sudah berakhir: permintaannya ikut mati
         let gone = a.signin("new@x.io", PW).await.unwrap();
         let t = a.request_email_change(&gone.access_token, PW, "thief@x.io", None).await.unwrap().unwrap();
+        assert_eq!(code(a.confirm_email_change(&session.access_token, &t).await), 401, "sesi lain milik user yang sama");
         a.logout(&gone.refresh_token).await.unwrap();
-        assert_eq!(code(a.confirm_email_change(&t).await), 401);
+        assert_eq!(code(a.confirm_email_change(&gone.access_token, &t).await), 401);
         // refresh bukan akhir sesi
         let t = a.request_email_change(&session.access_token, PW, "moved@x.io", None).await.unwrap().unwrap();
         let session = a.refresh(&session.refresh_token).await.unwrap();
-        a.confirm_email_change(&t).await.unwrap();
+        a.confirm_email_change(&session.access_token, &t).await.unwrap();
         assert_eq!(code(a.verify_token_strict(&session.access_token).await), 401);
         let session = a.signin("moved@x.io", PW).await.unwrap();
 
         // alamat keburu dipakai orang lain setelah token dibuat
         let t = a.request_email_change(&session.access_token, PW, "race@x.io", None).await.unwrap().unwrap();
         a.users.insert("race@x.io", "R", "h", true).unwrap();
-        assert_eq!(code(a.confirm_email_change(&t).await), 401);
+        assert_eq!(code(a.confirm_email_change(&session.access_token, &t).await), 401);
         // ganti password mematikan permintaan ganti email milik penyerang
         let t = a.request_email_change(&session.access_token, PW, "evil@x.io", None).await.unwrap().unwrap();
-        a.change_password(&session.access_token, PW, NEW_PW, None).await.unwrap();
-        assert_eq!(code(a.confirm_email_change(&t).await), 401);
+        let mine = a.change_password(&session.access_token, PW, NEW_PW, None).await.unwrap();
+        for at in [&session.access_token, &mine.access_token] {
+            assert_eq!(code(a.confirm_email_change(at, &t).await), 401);
+        }
+    }
+
+    #[tokio::test]
+    async fn clicking_someone_elses_email_change_link_never_adopts_their_account() {
+        let a = auth_sso(false, &[]).await;
+        a.users.insert("evil@x.io", "E", "", true).unwrap();
+        a.sso_login(idp("evil@x.io", true, "g-evil")).await.unwrap();
+        let r = a.request_password_reset("evil@x.io").await.unwrap().unwrap();
+        a.reset_password(&r, PW).await.unwrap();
+        let evil = a.signin("evil@x.io", PW).await.unwrap();
+        let link = a.request_email_change(&evil.access_token, PW, "victim@x.io", None).await.unwrap().unwrap();
+
+        // korban mengeklik tautannya: tanpa sesi, atau dengan sesi akunnya sendiri
+        a.users.insert("other@x.io", "V", &password::hash(PW).unwrap(), true).unwrap();
+        let victim = a.signin("other@x.io", PW).await.unwrap();
+        for at in ["", &victim.access_token] {
+            assert_eq!(code(a.confirm_email_change(at, &link).await), 401);
+        }
+        assert!(a.users.find_by_email("victim@x.io").await.unwrap().is_none());
+
+        // walau pemintanya sendiri yang menyelesaikan, SSO lama tidak lagi membuka akun ini
+        a.confirm_email_change(&evil.access_token, &link).await.unwrap();
+        assert_eq!(code(a.sso_login(idp("evil@x.io", true, "g-evil")).await), 403);
+        a.sso_login(idp("victim@x.io", true, "g-victim")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn email_change_loses_against_a_concurrent_password_reset() {
+        let a = auth().await;
+        a.users.insert("a@x.io", "A", &password::hash(PW).unwrap(), true).unwrap();
+        let t = a.signin("a@x.io", PW).await.unwrap();
+        let link = a.request_email_change(&t.access_token, PW, "thief@x.io", None).await.unwrap().unwrap();
+        // reset "commit" setelah Argus membaca user, sebelum change_email
+        *a.users.before_change_email.lock().unwrap() = Some(|u| u.password_hash = "baru".into());
+        assert_eq!(code(a.confirm_email_change(&t.access_token, &link).await), 401);
+        assert_eq!(a.users.users.lock().unwrap()[0].email, "a@x.io");
+    }
+
+    #[tokio::test]
+    async fn lookalike_unicode_emails_are_rejected() {
+        let a = auth().await;
+        a.users.insert("mike@x.io", "M", &password::hash(PW).unwrap(), true).unwrap();
+        for bad in ["mi\u{212A}e@x.io", "MI\u{212A}E@X.IO", "mïke@x.io", "mike@\u{212A}x.io"] {
+            assert_eq!(code(a.request_password_reset(bad).await), 400, "{bad}");
+            assert_eq!(code(a.login(bad, PW).await), 400, "{bad}");
+        }
+        assert_eq!(normalize_email(" MIKE@x.io ").unwrap(), "mike@x.io");
+    }
+
+    #[tokio::test]
+    async fn plus_tags_share_one_email_budget() {
+        let a = auth_default_limits().await;
+        let mut sent = 0;
+        for i in 0..5 {
+            let r = a.register(&format!("victim+{i}@x.io"), PW, "V").await.unwrap();
+            sent += !matches!(r, Registration::EmailThrottled { .. }) as u32;
+        }
+        assert_eq!(sent, 1);
+        // hanya untuk hitungan: akunnya tetap terpisah
+        assert!(a.users.find_by_email("victim+3@x.io").await.unwrap().is_some());
+        assert_eq!(mailbox("v.ictim+a@gmail.com"), mailbox("victim@googlemail.com"));
+        assert_eq!(mailbox("+x@x.io"), "+x@x.io");
+        assert_ne!(mailbox("a.b@x.io"), mailbox("ab@x.io"));
     }
 
     #[tokio::test]

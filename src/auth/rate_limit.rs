@@ -116,6 +116,8 @@ pub(super) const MFA_USED_SCOPE: &str = "mfa-used";
 /// /64 karena satu pelanggan menguasai seluruh blok itu. Selain IP dipakai apa adanya.
 pub(super) fn client_identity(client: &str) -> String {
     let client = client.trim();
+    // "[2001:db8::1]" tanpa port: bentuk di URL dan header `Forwarded`
+    let client = client.strip_prefix('[').and_then(|c| c.strip_suffix(']')).unwrap_or(client);
     let ip = client
         .parse::<IpAddr>()
         .or_else(|_| client.parse::<SocketAddr>().map(|s| s.ip()))
@@ -207,6 +209,7 @@ mod tests {
         }
         let a = client_identity("2001:db8:1:2::1");
         assert_eq!(a, client_identity("[2001:db8:1:2:ffff::9]:443"));
+        assert_eq!(a, client_identity("[2001:db8:1:2::1]"));
         assert_ne!(a, client_identity("2001:db8:1:3::1"));
         assert_eq!(client_identity("device-abc"), "device-abc");
     }

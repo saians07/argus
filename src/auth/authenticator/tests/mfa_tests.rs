@@ -9,6 +9,8 @@ const MAIL: &str = "a@x.io";
 
 #[derive(Default)]
 struct Factors {
+    /// baris yang "commit" tepat sebelum insert berikutnya
+    before_insert: Mutex<Option<MfaRecord>>,
     rows: Mutex<Vec<MfaRecord>>,
     down: std::sync::atomic::AtomicBool,
 }
@@ -25,6 +27,7 @@ impl MfaStore for Factors {
     }
     async fn insert(&self, record: MfaRecord) -> Result<(), ArgusErr> {
         let mut rows = self.rows.lock().unwrap();
+        rows.extend(self.before_insert.lock().unwrap().take());
         if rows.iter().any(|r| r.id == record.id) {
             return Err(ArgusErr::operation_ori("UNIQUE"));
         }
@@ -651,19 +654,56 @@ async fn enabling_mfa_or_revoking_sessions_kills_a_thiefs_email_change() {
     let ask = async |to: &str| a.request_email_change(&thief.access_token, PW, to, None).await.unwrap().unwrap();
     let first = ask("thief@x.io").await;
     enroll_totp(&a, &store, &mut t).await;
-    assert_eq!(code(a.confirm_email_change(&first).await), 401);
+    for at in [&thief.access_token, &t.access_token] {
+        assert_eq!(code(a.confirm_email_change(at, &first).await), 401);
+    }
     assert_eq!(a.users.users.lock().unwrap()[0].email, MAIL);
     assert!(a.verify_token_strict(&t.access_token).await.is_ok(), "sesi pemilik tidak ikut mati");
 
     let (a, _, t) = setup().await;
     let token = a.request_email_change(&t.access_token, PW, "thief@x.io", None).await.unwrap().unwrap();
     a.revoke_all_sessions(1).await.unwrap();
-    assert_eq!(code(a.confirm_email_change(&token).await), 401);
+    assert_eq!(code(a.confirm_email_change(&t.access_token, &token).await), 401);
     // gagal tertutup
     let t = a.signin(MAIL, PW).await.unwrap();
     let token = a.request_email_change(&t.access_token, PW, "new@x.io", None).await.unwrap().unwrap();
     a.tokens.down.store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(a.confirm_email_change(&token).await.is_err());
+    assert!(a.confirm_email_change(&t.access_token, &token).await.is_err());
     a.tokens.down.store(false, std::sync::atomic::Ordering::SeqCst);
-    a.confirm_email_change(&token).await.unwrap();
+    a.confirm_email_change(&t.access_token, &token).await.unwrap();
+}
+
+#[tokio::test]
+async fn enrollment_started_without_mfa_cannot_finish_after_the_owner_enrolled() {
+    // pencuri dan pemilik sama-sama mulai saat belum ada faktor
+    let (a, store, mut t) = setup().await;
+    let thief = a.signin(MAIL, PW).await.unwrap();
+    let e = a.begin_totp_enrollment(&thief.access_token, PW, None).await.unwrap();
+    enroll_totp(&a, &store, &mut t).await;
+    // sesi pencuri sudah mati; dengan sesi yang hidup pun token pendaftarannya tidak berlaku
+    for at in [&thief.access_token, &t.access_token] {
+        assert_eq!(code(a.finish_totp_enrollment(at, &e.token, &totp_code(&e.secret), "x").await), 401);
+    }
+    let owners = store.rows.lock().unwrap().clone();
+    assert_eq!(owners.len(), 2, "satu faktor dan kode pemulihannya");
+
+    // faktor pemilik "commit" di antara pengecekan dan insert milik pencuri
+    let (a, store, t) = setup().await;
+    let e = a.begin_totp_enrollment(&t.access_token, PW, None).await.unwrap();
+    let factor = owners.iter().find(|r| r.kind == MfaKind::Totp).unwrap().clone();
+    *store.before_insert.lock().unwrap() = Some(factor.clone());
+    assert_eq!(code(a.finish_totp_enrollment(&t.access_token, &e.token, &totp_code(&e.secret), "x").await), 401);
+    let left: Vec<String> = store.rows.lock().unwrap().iter().map(|r| r.id.clone()).collect();
+    assert_eq!(left, [factor.id], "faktor pencuri dihapus, dan kode pemulihan tidak ditimpa");
+}
+
+#[tokio::test]
+async fn session_revoked_during_enrollment_leaves_no_factor() {
+    let (a, store, t) = setup().await;
+    let e = a.begin_totp_enrollment(&t.access_token, PW, None).await.unwrap();
+    let sid = a.verify_token(&t.access_token).unwrap().sid;
+    // baca user kedua terjadi setelah insert; saat itu sesinya sudah dicabut
+    a.tokens.revoke_on_check.lock().unwrap().replace((sid, 1));
+    assert_eq!(code(a.finish_totp_enrollment(&t.access_token, &e.token, &totp_code(&e.secret), "x").await), 401);
+    assert!(store.rows.lock().unwrap().is_empty());
 }

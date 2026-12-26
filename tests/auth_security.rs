@@ -131,11 +131,15 @@ impl UserRepository for Users {
         u.password_hash = new.into();
         Ok(true)
     }
-    async fn change_email(&self, uid: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+    async fn change_password(&self, uid: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+        self.replace_password_hash(uid, expected, new).await
+    }
+    async fn change_email(&self, uid: i64, expected: &str, hash: &str, new: &str) -> Result<bool, ArgusErr> {
         let mut rows = self.rows.lock().unwrap();
-        let Some(u) = rows.iter_mut().find(|u| u.id == uid && u.is_active && u.email == expected) else {
+        let Some(u) = rows.iter_mut().find(|u| u.id == uid && u.is_active && u.email == expected && u.password_hash == hash) else {
             return Ok(false);
         };
+        self.identities.lock().unwrap().retain(|x| x.2 != uid);
         u.email = new.into();
         u.email_verified = true;
         Ok(true)
