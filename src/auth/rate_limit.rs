@@ -8,7 +8,8 @@ use std::{
 use crate::errors::error::ArgusErr;
 
 /// Penghitung jendela tetap. Implementasi bawaan: [`MemoryRateLimiter`] (satu proses) dan
-/// `IrisRateLimiter` di Iris (lewat database, untuk banyak instance).
+/// `IrisRateLimiter` di Iris (lewat database, untuk banyak instance). Uji implementasi lain dengan
+/// `argus::auth::testing::rate_limiter` (fitur `testing`).
 #[async_trait::async_trait]
 pub trait RateLimiter: Send + Sync {
     /// Tambah satu dan kembalikan jumlah terbaru dalam jendela berjalan. WAJIB atomik: dua

@@ -3,6 +3,8 @@ use crate::errors::error::ArgusErr;
 
 /// Trait yang diimplementasikan oleh konsumen untuk operasi user ke database.
 ///
+/// Uji implementasinya dengan `argus::auth::testing::user_repository` (fitur `testing`).
+///
 /// Contoh implementasi menggunakan Iris:
 /// ```ignore
 /// use argus::auth::{UserRepository, AuthUser};
@@ -53,7 +55,9 @@ pub trait UserRepository: Send + Sync {
         password_hash: &str,
     ) -> Result<AuthUser, ArgusErr>;
 
-    /// Cari user berdasarkan identitas SSO `(issuer, subject)`.
+    /// Cari user berdasarkan identitas SSO `(issuer, subject)`. Keduanya dicocokkan persis, termasuk
+    /// huruf besar/kecil: `sub` yang hanya beda huruf adalah orang lain. Hati-hati dengan collation
+    /// case-insensitive (bawaan MySQL dan SQL Server); hal yang sama berlaku untuk hash dan token.
     async fn find_by_identity(
         &self,
         issuer: &str,

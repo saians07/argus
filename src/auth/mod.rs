@@ -6,6 +6,8 @@ pub mod models;
 pub mod rate_limit;
 pub mod repository;
 pub mod store;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 mod jwt;
 mod oidc;

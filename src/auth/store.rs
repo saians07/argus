@@ -18,10 +18,12 @@ use crate::errors::error::ArgusErr;
 ///   sampai `family_expires_at`; deteksi reuse bergantung padanya. Purge hanya untuk family
 ///   yang `family_expires_at`-nya sudah lewat.
 ///
-/// Implementasikan menggunakan Iris atau storage lain sesuai kebutuhan.
+/// Implementasikan menggunakan Iris atau storage lain sesuai kebutuhan, lalu uji dengan
+/// `argus::auth::testing::token_store` (fitur `testing`).
 #[async_trait::async_trait]
 pub trait TokenStore: Send + Sync {
-    /// Simpan token. Membuat family (dengan `family_expires_at`) bila belum ada.
+    /// Simpan token. Membuat family (dengan `family_expires_at`) bila belum ada; bila sudah ada,
+    /// `family_expires_at` milik family tidak berubah.
     async fn store(
         &self,
         user_id: i64,

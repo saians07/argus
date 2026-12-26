@@ -78,7 +78,8 @@ impl std::fmt::Debug for MfaRecord {
     }
 }
 
-/// Penyimpanan faktor MFA. Implementasi bawaan: `IrisMfaStore` di Iris.
+/// Penyimpanan faktor MFA. Implementasi bawaan: `IrisMfaStore` di Iris. Uji implementasi lain dengan
+/// `argus::auth::testing::mfa_store` (fitur `testing`).
 #[async_trait::async_trait]
 pub trait MfaStore: Send + Sync {
     /// Semua baris milik user. Wajib membaca data terbaru (primary, bukan replica atau cache), dan

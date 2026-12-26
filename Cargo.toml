@@ -35,6 +35,8 @@ tokio = { version = "1", optional = true, features = ["rt", "sync", "time"] }
 log = ["dep:tracing-subscriber", "dep:jiff"]
 scheduler = ["dep:apalis", "dep:apalis-cron", "dep:jiff-cron"]
 auth = ["dep:jiff", "dep:argon2", "dep:jsonwebtoken", "dep:openidconnect", "dep:rand", "dep:sha2", "dep:sha1", "dep:tokio", "dep:serde_json", "dep:base64", "dep:aws-lc-rs", "dep:totp-rs", "dep:webauthn-rs"]
+# Tes kontrak untuk implementasi storage, lihat src/auth/testing.rs. Hanya untuk [dev-dependencies].
+testing = ["auth"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }
