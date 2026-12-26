@@ -66,8 +66,13 @@ pub struct RateLimits {
     pub limiter: Arc<dyn RateLimiter>,
     /// Percobaan password per akun sejak login sukses terakhir. Default 10 per 15 menit.
     pub login: Limit,
-    /// Batas keras per akun, dihapus oleh login sukses atau reset password. Default 100 per tahun,
-    /// mengikuti batas 100 kegagalan berturut-turut di NIST SP 800-63B-4.
+    /// Percobaan login per akun yang masih dianggap wajar. Default 10 per hari. Kelebihannya
+    /// dihitung ke `login_total`. Penyerang yang tetap di bawah angka ini mendapat paling banyak
+    /// 3.650 tebakan setahun per akun.
+    pub login_daily: Limit,
+    /// Batas keras per akun, dihapus oleh login sukses atau reset password. Default 100 per tahun.
+    /// Untuk login hanya menghitung kelebihan dari `login_daily`; untuk konfirmasi ulang dan kode
+    /// TOTP semua percobaan dihitung (batas 100 kegagalan di NIST SP 800-63B-4).
     pub login_total: Limit,
     /// Jeda antar email ke satu alamat. Default 1 per menit.
     pub email: Limit,
@@ -84,6 +89,7 @@ impl RateLimits {
         Self {
             limiter,
             login: Limit::new(10, MINUTE.saturating_mul(15)),
+            login_daily: Limit::new(10, DAY),
             login_total: Limit::new(100, YEAR),
             email: Limit::new(1, MINUTE),
             email_daily: Limit::new(5, DAY),

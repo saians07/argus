@@ -643,3 +643,27 @@ async fn passkey_user_handle_is_stable_but_needs_the_key_to_guess() {
     let other = "c2Vjb25kLWtleS1zZWNvbmQta2V5LXNlY29uZC1rZXk=";
     assert_ne!(handle(KEY).await, handle(other).await);
 }
+
+#[tokio::test]
+async fn enabling_mfa_or_revoking_sessions_kills_a_thiefs_email_change() {
+    let (a, store, mut t) = setup().await;
+    let thief = a.signin(MAIL, PW).await.unwrap();
+    let ask = async |to: &str| a.request_email_change(&thief.access_token, PW, to, None).await.unwrap().unwrap();
+    let first = ask("thief@x.io").await;
+    enroll_totp(&a, &store, &mut t).await;
+    assert_eq!(code(a.confirm_email_change(&first).await), 401);
+    assert_eq!(a.users.users.lock().unwrap()[0].email, MAIL);
+    assert!(a.verify_token_strict(&t.access_token).await.is_ok(), "sesi pemilik tidak ikut mati");
+
+    let (a, _, t) = setup().await;
+    let token = a.request_email_change(&t.access_token, PW, "thief@x.io", None).await.unwrap().unwrap();
+    a.revoke_all_sessions(1).await.unwrap();
+    assert_eq!(code(a.confirm_email_change(&token).await), 401);
+    // gagal tertutup
+    let t = a.signin(MAIL, PW).await.unwrap();
+    let token = a.request_email_change(&t.access_token, PW, "new@x.io", None).await.unwrap().unwrap();
+    a.tokens.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(a.confirm_email_change(&token).await.is_err());
+    a.tokens.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    a.confirm_email_change(&token).await.unwrap();
+}

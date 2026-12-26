@@ -33,6 +33,9 @@ pub(super) struct EmailTokenClaims {
     /// sekali pakai tanpa tabel tambahan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pwf: Option<String>,
+    /// Sesi yang meminta ganti email: permintaannya ikut mati begitu sesi itu berakhir.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
     iss: String,
     aud: String,
     jti: String,
@@ -208,13 +211,15 @@ impl JwtManager {
         format!("{}#{suffix}", self.audience)
     }
 
-    /// `password_fingerprint` mengikat token ke password saat ini (lihat `EmailTokenClaims`).
+    /// `password_fingerprint` mengikat token ke password saat ini, dan `session_id` ke satu sesi
+    /// (lihat `EmailTokenClaims`).
     pub fn sign_email_token(
         &self,
         purpose: EmailTokenPurpose,
         user_id: i64,
         email: &str,
         password_fingerprint: Option<String>,
+        session_id: Option<String>,
         ttl: Duration,
     ) -> Result<String, ArgusErr> {
         let now = Timestamp::now().as_second() as u64;
@@ -222,6 +227,7 @@ impl JwtManager {
             sub: user_id,
             email: email.to_owned(),
             pwf: password_fingerprint,
+            sid: session_id,
             iss: self.issuer.clone(),
             aud: self.email_token_audience(purpose),
             jti: rand::rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect(),

@@ -43,19 +43,28 @@ fn is_common(password: &str) -> bool {
         .contains(password.to_lowercase().as_str())
 }
 
-/// Parameter untuk memperbarui hash ini, atau `None` bila tidak perlu: algoritmanya sudah benar dan
-/// biayanya (memori x iterasi) minimal sama dengan bawaan. Tidak pernah menurunkan memori atau
-/// iterasi, sehingga hash impor yang sengaja dibuat lebih kuat tidak dilemahkan.
+/// Memori terkecil yang disarankan OWASP untuk Argon2id. Di bawahnya, iterasi sebanyak apa pun tidak
+/// menahan penebakan paralel dengan GPU.
+const MIN_MEMORY_KIB: u32 = 7 * 1024;
+
+/// Parameter untuk memperbarui hash ini, atau `None` bila tidak perlu: algoritmanya sudah benar,
+/// memorinya minimal `MIN_MEMORY_KIB`, dan biayanya (memori x iterasi) minimal sama dengan bawaan.
+///
+/// Memori dan biaya total tidak pernah turun, sehingga hash impor yang sengaja dibuat lebih kuat
+/// tidak dilemahkan. Iterasi boleh turun bila memorinya naik: kalau tidak, hash bermemori kecil
+/// dengan banyak iterasi akan menjadi berkali-kali lebih lambat di setiap login.
 pub fn upgrade_params(hash: &str) -> Option<Params> {
     let parsed = PasswordHash::new(hash).ok()?;
     let d = Params::default();
     let Ok(p) = Params::try_from(&parsed) else { return Some(d) };
     let cost = |p: &Params| u64::from(p.m_cost()) * u64::from(p.t_cost());
     let current = parsed.algorithm == argon2::ARGON2ID_IDENT && parsed.version == Some(argon2::Version::default().into());
-    if current && cost(&p) >= cost(&d) {
+    if current && p.m_cost() >= MIN_MEMORY_KIB && cost(&p) >= cost(&d) {
         return None;
     }
-    Params::new(p.m_cost().max(d.m_cost()), p.t_cost().max(d.t_cost()), d.p_cost(), None).ok()
+    let memory = p.m_cost().max(d.m_cost());
+    let iterations = u32::try_from(cost(&p).div_ceil(u64::from(memory))).ok()?.max(d.t_cost());
+    Params::new(memory, iterations, d.p_cost(), None).ok()
 }
 
 const COMMON_BASES: &[&str] = &[
@@ -211,7 +220,11 @@ mod tests {
             assert_eq!(target(&old(Argon2id, m, t)), None, "m={m} t={t}");
         }
         assert_eq!(target(&old(Argon2i, 32768, 3)), Some((32768, 3)));
-        assert_eq!(target(&old(Argon2id, 8192, 3)), Some((19456, 3)));
+        assert_eq!(target(&old(Argon2id, 8192, 3)), Some((19456, 2)));
+        // memori terlalu kecil walau iterasinya banyak: biaya total tetap, tidak berlipat ganda
+        assert_eq!(target(&old(Argon2id, 4096, 10)), Some((19456, 3)));
+        assert_eq!(target(&old(Argon2id, 1024, 100)), Some((19456, 6)));
+        assert_eq!(target(&old(Argon2id, 7168, 6)), None);
         let upgraded = hash_with("x", upgrade_params(&old(Argon2i, 32768, 3)).unwrap()).unwrap();
         assert!(verify("x", &upgraded).unwrap() && upgrade_params(&upgraded).is_none());
     }
