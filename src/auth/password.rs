@@ -93,13 +93,23 @@ pub fn upgrade_params(hash: &str) -> Option<Params> {
 }
 
 const COMMON_BASES: &[&str] = &[
-    "password", "passw0rd", "p@ssword", "p@ssw0rd", "qwerty", "qwertyuiop", "qwertyuiopasdf",
-    "asdfghjkl", "zxcvbnm", "iloveyou", "letmein", "welcome", "administrator", "admin",
-    "changeme", "trustno1", "football", "baseball", "monkey", "dragon", "masterkey", "abc123",
+    "password", "passwd", "qwerty", "qwertyuiop", "qwertyuiopasdf", "asdfghjkl", "zxcvbnm", "iloveyou",
+    "letmein", "welcome", "administrator", "admin", "changeme", "trustno", "football", "baseball",
+    "monkey", "dragon", "masterkey", "master", "abc", "abcd", "login", "user", "root", "test", "secret",
+    "super", "sunshine", "princess", "hello",
+    // Indonesia
+    "bismillah", "alhamdulillah", "assalamualaikum", "subhanallah", "allahuakbar", "insyaallah",
+    "indonesia", "merdeka", "garuda", "pancasila", "jakarta", "bandung", "surabaya", "semarang",
+    "yogyakarta", "jogja", "medan", "makassar", "palembang", "denpasar", "bali", "bogor", "depok",
+    "tangerang", "bekasi", "malang", "solo", "padang", "lampung", "pontianak", "balikpapan", "manado",
+    "sayang", "cinta", "aku", "kamu", "sandi", "kata", "rahasia", "sukses", "semangat", "keluarga",
+    "bahagia", "selamat", "ganteng", "cantik", "persib", "persija", "januari", "februari", "maret", "april",
+    "mei", "juni", "juli", "agustus", "september", "oktober", "november", "desember",
 ];
 
 /// Menolak pola yang jelas lemah: karakter sama semua, <4 karakter unik, urutan naik/turun
-/// (mis. `123456789012`, `abcdefghijkl`), dan password umum yang hanya ditambah angka/simbol di ujung.
+/// (mis. `123456789012`, `abcdefghijkl`), dan kata umum yang hanya digabung atau ditambah
+/// angka dan simbol.
 fn is_weak(password: &str) -> bool {
     let chars: Vec<char> = password.chars().collect();
     let unique: HashSet<char> = chars.iter().copied().collect();
@@ -117,9 +127,36 @@ fn is_weak(password: &str) -> bool {
     if steps.iter().all(|s| *s == 1) || steps.iter().all(|s| *s == -1) {
         return true;
     }
+    // "Jakarta20262026" dan "2026!passwordadmin" hanya sekuat kata-katanya.
     let lower = password.to_lowercase();
-    let base = lower.trim_end_matches(|c: char| c.is_ascii_digit() || "!@#$%^&*._-".contains(c));
-    COMMON_BASES.contains(&base)
+    let core = lower.trim_matches(|c: char| !c.is_alphabetic());
+    let plain: String = core
+        .chars()
+        .map(|c| match c {
+            '0' => 'o',
+            '1' => 'i',
+            '3' => 'e',
+            '4' | '@' => 'a',
+            '5' | '$' => 's',
+            c => c,
+        })
+        .filter(|c| c.is_alphabetic())
+        .collect();
+    is_common_words(&plain)
+}
+
+/// Seluruhnya tersusun dari `COMMON_BASES`.
+fn is_common_words(text: &str) -> bool {
+    let mut reachable = vec![false; text.len() + 1];
+    reachable[0] = true;
+    for i in 0..text.len() {
+        if reachable[i] {
+            for word in COMMON_BASES.iter().filter(|w| text.as_bytes()[i..].starts_with(w.as_bytes())) {
+                reachable[i + word.len()] = true;
+            }
+        }
+    }
+    !text.is_empty() && reachable[text.len()]
 }
 
 /// Validasi password untuk login: tidak kosong dan tidak melebihi batas atas.
@@ -191,32 +228,24 @@ where
     .map_err(|e| ArgusErr::operation("Password worker task failed", e))
 }
 
-pub async fn hash_async(limit: &Arc<Semaphore>, password: String) -> Result<String, ArgusErr> {
-    run_limited(&[limit], move || hash(&password)).await?
+/// `lane` adalah semua semaphore yang harus dilewati, dari yang paling sempit: yang mengantre di jalur
+/// sempit tidak memegang izin bersama. Lihat `ArgusAuth::lane`.
+pub async fn hash_async(lane: &[&Arc<Semaphore>], password: String) -> Result<String, ArgusErr> {
+    run_limited(lane, move || hash(&password)).await?
 }
 
-/// Untuk registrasi. `share` lebih kecil dari `limit`, supaya banjir pendaftaran tidak menghabiskan
-/// semua izin dan membuat login ikut 503.
-pub async fn hash_for_signup(share: &Arc<Semaphore>, limit: &Arc<Semaphore>, password: String) -> Result<String, ArgusErr> {
-    run_limited(&[share, limit], move || hash(&password)).await?
+pub async fn rehash_async(lane: &[&Arc<Semaphore>], password: String, params: Params) -> Result<String, ArgusErr> {
+    run_limited(lane, move || hash_with(&password, params)).await?
 }
 
-pub async fn rehash_async(limit: &Arc<Semaphore>, password: String, params: Params) -> Result<String, ArgusErr> {
-    run_limited(&[limit], move || hash_with(&password, params)).await?
-}
-
-pub async fn verify_async(
-    limit: &Arc<Semaphore>,
-    password: String,
-    hash: String,
-) -> Result<bool, ArgusErr> {
-    run_limited(&[limit], move || verify(&password, &hash)).await?
+pub async fn verify_async(lane: &[&Arc<Semaphore>], password: String, hash: String) -> Result<bool, ArgusErr> {
+    run_limited(lane, move || verify(&password, &hash)).await?
 }
 
 /// Error antrian (503) WAJIB diteruskan: kalau ditelan, saat pool penuh email tak dikenal dijawab
 /// 401 sementara email terdaftar dijawab 503.
-pub async fn verify_dummy_async(limit: &Arc<Semaphore>, password: String) -> Result<(), ArgusErr> {
-    run_limited(&[limit], move || verify_dummy(&password)).await
+pub async fn verify_dummy_async(lane: &[&Arc<Semaphore>], password: String) -> Result<(), ArgusErr> {
+    run_limited(lane, move || verify_dummy(&password)).await
 }
 
 /// Antrian dibatasi oleh timeout: lewat batas ini request ditolak 503 alih-alih menumpuk.
@@ -298,7 +327,8 @@ mod tests {
         let policy = PasswordPolicy::default().with_min_length(12);
         for bad in [
             "", "short", "123456789012", "210987654321", "abcdefghijkl", "aaaaaaaaaaaa", "abababababab",
-            "password1234", "Password123!", "qwertyuiop12", "😀😀😀", "😀😀😀😀😀😀😀😀😀😀😀😀",
+            "password1234", "Password123!", "qwertyuiop12", "bismillah123456", "Jakarta20262026", "passwordadmin123",
+            "2026-P@ssw0rd-Admin!", "cintaindonesia2026", "😀😀😀", "😀😀😀😀😀😀😀😀😀😀😀😀",
         ] {
             assert!(validate_new(&policy, bad, "", "").await.is_err(), "{bad:?} seharusnya ditolak");
         }

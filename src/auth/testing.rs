@@ -396,6 +396,30 @@ async fn email_change(c: &Ctx) {
     let p = c.user("email-pending", &phc("1")).await;
     assert!(ok("change_email", c.users.change_email(p.id, &p.email, &phc("1"), &c.mail("email-terbukti")).await));
     c.assert_password(p.id, &phc("1"), true, "change_email harus memverifikasi email").await;
+
+    // Alamat yang hanya dipegang akun belum terverifikasi tidak boleh terblokir.
+    let squatter = c.user("email-diduduki", &phc("9")).await;
+    c.session(squatter.id, "penduduk").await;
+    let rule = "change_email yang batal tidak boleh menghapus pemegang alamat barunya";
+    let (mine, wanted) = (c.mail("email-terbukti"), c.mail("email-diduduki"));
+    let refused = c.users.change_email(p.id, &mine, &phc("salah"), &wanted).await;
+    assert!(!matches!(refused, Ok(true)), "change_email: expected_hash yang tidak cocok harus false");
+    let kept = ok("find_by_id", c.users.find_by_id(squatter.id).await);
+    assert!(kept.is_some_and(|u| u.is_active && u.email == wanted && u.password_hash == phc("9")), "{rule}");
+    c.assert_alive("penduduk", rule).await;
+
+    let taken = c.users.change_email(p.id, &mine, &phc("1"), &wanted).await;
+    assert!(matches!(taken, Ok(true)), "change_email: alamat yang hanya dipegang akun aktif belum terverifikasi harus bisa diambil: {taken:?}");
+    assert_eq!(some("find_by_email", c.users.find_by_email(&wanted).await).id, p.id, "change_email: alamat yang diambil alih harus milik akun baru");
+    let gone = ok("find_by_id", c.users.find_by_id(squatter.id).await);
+    assert!(gone.is_none_or(|u| !u.is_active), "change_email: akun yang alamatnya diambil alih harus terhapus");
+    c.assert_revoked("penduduk", "change_email harus mencabut sesi akun yang alamatnya diambil alih").await;
+
+    let off = c.user("email-nonaktif", &phc("9")).await;
+    assert!(ok("offboard", c.users.offboard(off.id).await));
+    let taken = c.users.change_email(p.id, &wanted, &phc("1"), &c.mail("email-nonaktif")).await;
+    assert!(taken.is_err(), "change_email: alamat milik akun nonaktif harus error, juga bila belum terverifikasi");
+    assert_eq!(c.get(p.id).await.email, wanted, "change_email yang error tidak boleh mengubah apa pun");
 }
 
 async fn offboarding(c: &Ctx) {

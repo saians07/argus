@@ -25,6 +25,10 @@ pub struct TokenPair {
     pub refresh_token: String,
     /// Masa berlaku access_token dalam detik.
     pub expires_in: u64,
+    /// Terisi setelah login (`None` dari `refresh`). Simpan setahun di cookie `HttpOnly` dan kirimkan
+    /// ke `login`: perangkat ini punya jatah percobaan sendiri, jadi tidak ikut tertahan saat orang
+    /// lain menebak password akunnya. Bukan kredensial: password dan MFA tetap diminta.
+    pub device_token: Option<String>,
 }
 
 /// Hasil `oidc_callback`. Berisi token, jadi sengaja tanpa `Debug`/`Serialize`.
@@ -52,11 +56,24 @@ pub struct EmailProof {
     pub token: String,
 }
 
-/// Hasil `reset_password`.
+/// Kejadian yang perlu diberitahukan ke user, lihat `AuthConfig::on_alert`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SecurityAlert {
+    /// Password (atau login SSO) benar, tetapi MFA-nya salah, dari perangkat yang tidak dikenal.
+    /// Bila bukan user sendiri, password-nya sudah diketahui orang lain. Paling banyak sekali sehari
+    /// per user.
+    MfaFailed { user_id: i64 },
+}
+
+/// Hasil `reset_password`.
+#[derive(Clone)]
 pub struct PasswordReset {
     pub user_id: i64,
-    /// Login password-nya tadi terkunci sampai setahun karena terus ditebak, dan ia belum memakai
+    /// Simpan seperti `TokenPair::device_token`, supaya user bisa langsung login walau password-nya
+    /// terus ditebak orang lain.
+    pub device_token: String,
+    /// Login password-nya tadi sempat ditahan karena terus ditebak, dan ia belum memakai
     /// MFA. Setelah login, arahkan ke pendaftaran MFA, yang dikonfirmasi lewat email.
     pub recommend_mfa: bool,
 }
@@ -67,6 +84,9 @@ pub struct EmailChanged {
     pub user_id: i64,
     pub old_email: String,
     pub new_email: String,
+    /// Akun belum terverifikasi yang tadinya memegang alamat baru dan kini dihapus. Hapus juga data
+    /// aplikasinya, bila ada.
+    pub released_user_id: Option<i64>,
 }
 
 /// Apa yang terjadi pada akun saat login SSO.
@@ -162,6 +182,48 @@ pub struct OidcSession {
     pub csrf_state: String,
     pub nonce: String,
     pub pkce_verifier: String,
+}
+
+/// State satu konfirmasi ulang di IdP, dari `oidc_reauth_url`. Simpan seperti `OidcSession`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OidcReauth {
+    pub(super) session: OidcSession,
+    pub(super) sid: String,
+    pub(super) started_at: i64,
+}
+
+impl OidcReauth {
+    /// Untuk mencari state ini lagi saat callback, seperti `OidcSession::csrf_state`.
+    pub fn csrf_state(&self) -> &str {
+        &self.session.csrf_state
+    }
+}
+
+/// Bukti pertama untuk perintah sensitif. Sebagai JSON: `{"password": "..."}` atau `{"sso": "..."}`.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reauth {
+    Password(String),
+    /// Token dari `oidc_reauth_finish`. Untuk akun tanpa password dan aplikasi `sso_only`.
+    Sso(String),
+}
+
+impl From<&str> for Reauth {
+    fn from(password: &str) -> Self {
+        Self::Password(password.to_owned())
+    }
+}
+
+impl From<&String> for Reauth {
+    fn from(password: &String) -> Self {
+        Self::Password(password.clone())
+    }
+}
+
+impl From<&Reauth> for Reauth {
+    fn from(r: &Reauth) -> Self {
+        r.clone()
+    }
 }
 
 /// Identitas terverifikasi dari ID token OIDC (internal).

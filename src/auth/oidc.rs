@@ -7,13 +7,13 @@ use openidconnect::{
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
     EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope,
     TokenResponse,
-    core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
+    core::{CoreAuthPrompt, CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
     reqwest,
     ClaimsVerificationError, SignatureVerificationError,
 };
 
 use super::{
-    config::OidcConfig,
+    config::{GOOGLE_ISSUER, OidcConfig},
     models::{OidcSession, OidcUser, SsoAuthContext},
 };
 use crate::errors::error::ArgusErr;
@@ -163,10 +163,14 @@ impl OidcClient {
     ///
     /// Metadata diperbarui di sini juga: bila alamat login IdP pindah, tidak ada callback yang akan
     /// memicu pembaruannya.
-    pub async fn authorization_url(&self) -> Result<(String, OidcSession), ArgusErr> {
+    ///
+    /// `reauth` meminta IdP memverifikasi user sekali lagi. Google tidak mendukungnya: di sana user
+    /// hanya diminta memilih akun, dan `auth_time` (bila diaktifkan di Google Auth Platform)
+    /// menunjukkan kapan ia terakhir login.
+    pub async fn authorization_url(&self, reauth: bool) -> Result<(String, OidcSession), ArgusErr> {
         let client = self.fresh_client().await?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let (url, csrf, nonce) = client
+        let mut request = client
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
                 CsrfToken::new_random,
@@ -175,8 +179,15 @@ impl OidcClient {
             .add_scope(Scope::new("openid".into()))
             .add_scope(Scope::new("email".into()))
             .add_scope(Scope::new("profile".into()))
-            .set_pkce_challenge(challenge)
-            .url();
+            .set_pkce_challenge(challenge);
+        if reauth && self.issuer.url().as_str().trim_end_matches('/') == GOOGLE_ISSUER {
+            request = request
+                .add_prompt(CoreAuthPrompt::SelectAccount)
+                .add_extra_param("claims", r#"{"id_token":{"auth_time":{"essential":true}}}"#);
+        } else if reauth {
+            request = request.add_prompt(CoreAuthPrompt::Login).set_max_age(Duration::ZERO);
+        }
+        let (url, csrf, nonce) = request.url();
 
         Ok((
             url.to_string(),
@@ -388,15 +399,15 @@ mod tests {
     async fn starting_a_login_also_refreshes_old_metadata() {
         let (state, config) = idp("").await;
         let mut c = OidcClient::new(&config).await.unwrap();
-        c.authorization_url().await.unwrap();
+        c.authorization_url(false).await.unwrap();
         assert_eq!(state.discoveries.load(SeqCst), 1, "masih segar");
         c.max_age = Duration::ZERO;
-        c.authorization_url().await.unwrap();
+        c.authorization_url(false).await.unwrap();
         assert_eq!(state.discoveries.load(SeqCst), 2);
         state.down.store(true, SeqCst);
-        assert!(c.authorization_url().await.is_ok(), "gangguan sesaat");
+        assert!(c.authorization_url(false).await.is_ok(), "gangguan sesaat");
         c.max_stale = Duration::ZERO;
-        assert!(c.authorization_url().await.is_err(), "terlalu lama");
+        assert!(c.authorization_url(false).await.is_err(), "terlalu lama");
     }
 
     #[tokio::test]

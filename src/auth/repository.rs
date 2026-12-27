@@ -154,8 +154,12 @@ pub trait UserRepository: Send + Sync + 'static {
     ) -> Result<bool, ArgusErr>;
 
     /// Ganti email dan set `email_verified = true`, hanya jika email saat ini masih
-    /// `expected_email`, `password_hash` masih `expected_hash`, dan akun aktif. Email baru yang sudah
-    /// dipakai akun lain harus menjadi error. `true` jika baris berubah.
+    /// `expected_email`, `password_hash` masih `expected_hash`, dan akun aktif. `true` jika baris berubah.
+    ///
+    /// Email baru yang dipakai akun lain harus menjadi error, KECUALI akun itu aktif dan belum
+    /// terverifikasi: hapus akun itu (seperti menghapus user, sesinya ikut dicabut) dalam transaksi yang
+    /// SAMA. Kalau tidak, siapa pun bisa memblokir sebuah alamat dengan mendaftarkannya. Bila penggantian
+    /// emailnya batal, akun itu tidak boleh berubah.
     ///
     /// Dalam transaksi yang SAMA hapus semua identitas SSO user dan cabut semua sesinya. Identitas
     /// itu milik pemegang email lama: bila dibiarkan, ia tetap bisa masuk ke akun ini lewat SSO.

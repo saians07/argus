@@ -1,6 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
-use super::{breach::BreachedPasswordChecker, mfa::MfaConfig, rate_limit::RateLimits};
+use super::{breach::BreachedPasswordChecker, mfa::MfaConfig, models::SecurityAlert, rate_limit::RateLimits};
+
+/// Lihat `AuthConfig::on_alert`.
+pub type AlertHook = Arc<dyn Fn(SecurityAlert) + Send + Sync>;
 
 pub struct AuthConfig {
     pub jwt: JwtConfig,
@@ -16,7 +19,19 @@ pub struct AuthConfig {
     pub rate_limits: RateLimits,
     /// Batas operasi hash/verify password Argon2 yang berjalan bersamaan (1..=64).
     /// Argon2 default memakai ~19 MiB per operasi; sesuaikan dengan memori & jumlah core.
+    ///
+    /// Seperempatnya dicadangkan untuk perangkat yang dikenal, user yang sudah login, dan pemegang
+    /// tautan email. Pakai minimal 2: dengan 1 tidak ada yang bisa dicadangkan.
     pub max_concurrent_password_ops: usize,
+    /// Batas global login dan registrasi dari perangkat yang tidak dikenal, per menit dan per proses.
+    /// Di atasnya dijawab 503. Menahan serangan dari banyak alamat IP sekaligus. Default 3.000.
+    pub max_public_password_ops_per_minute: u32,
+    /// Semua user wajib masuk lewat SSO. Registrasi, login password, reset password, ganti password,
+    /// dan ganti email dijawab 403. Konfirmasi memakai `Reauth::Sso`. Butuh `oidc`.
+    pub sso_only: bool,
+    /// Dipanggil saat user perlu diberi tahu, misalnya lewat email. Harus cepat: kirim emailnya di
+    /// background. Default `None`.
+    pub on_alert: Option<AlertHook>,
     /// Wajibkan email terverifikasi untuk login dan refresh (login 401, refresh 403 bila belum).
     /// Rekomendasi: `true`. Pastikan user yang sudah ada punya `email_verified = true` sebelum
     /// mengaktifkannya.
@@ -39,6 +54,9 @@ impl AuthConfig {
             mfa: None,
             rate_limits,
             max_concurrent_password_ops: 4,
+            max_public_password_ops_per_minute: 3_000,
+            sso_only: false,
+            on_alert: None,
             require_verified_email: true,
             email_verification_ttl: Duration::from_secs(60 * 60),
         }
@@ -114,6 +132,11 @@ pub struct JwtConfig {
     /// Key lama yang tokennya masih diterima. Rotasi terjadwal: pasang key baru di atas, pindahkan
     /// public key lama ke sini, hapus setelah token terpanjang kedaluwarsa (paling lama 1 jam). Key BOCOR jangan ditaruh di sini: hapus langsung.
     pub previous_keys: Vec<VerificationKey>,
+    /// 32 byte acak dalam base64 (`openssl rand -base64 32`), untuk semua token selain access token:
+    /// tautan email, konfirmasi SSO, dan penanda perangkat. Simpan terpisah dari private key: siapa
+    /// pun yang memegangnya bisa membuat tautan reset untuk akun tanpa password. Menggantinya mematikan
+    /// tautan yang beredar dan membuat semua perangkat tidak dikenal lagi.
+    pub internal_key: String,
     /// Masa berlaku access token. Default 15 menit, maks. 1 jam.
     pub access_token_ttl: Duration,
     /// Masa berlaku satu refresh token, dan tidak pernah melewati umur sesinya. Default 24 jam,
@@ -136,6 +159,7 @@ impl JwtConfig {
         algorithm: JwtAlgorithm,
         private_key_pem: impl Into<String>,
         public_key_pem: impl Into<String>,
+        internal_key: impl Into<String>,
         audience: impl Into<String>,
         issuer: impl Into<String>,
     ) -> Self {
@@ -144,6 +168,7 @@ impl JwtConfig {
             private_key_pem: private_key_pem.into(),
             public_key_pem: public_key_pem.into(),
             previous_keys: Vec::new(),
+            internal_key: internal_key.into(),
             access_token_ttl: Duration::from_secs(15 * 60),
             refresh_token_ttl: Duration::from_secs(24 * 60 * 60),
             session_max_lifetime: Duration::from_secs(24 * 60 * 60),

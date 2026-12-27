@@ -63,23 +63,27 @@ impl Default for ClientBan {
 
 const SECOND: Duration = Duration::from_secs(1);
 const MINUTE: Duration = Duration::from_secs(60);
+/// Berapa lama jeda login sebelumnya diingat.
+pub(super) const DELAY_MEMORY: Duration = Duration::from_secs(7 * 86400);
 pub(super) const YEAR: Duration = Duration::from_secs(365 * 86400);
-const DAY: Duration = Duration::from_secs(86400);
+pub(super) const DAY: Duration = Duration::from_secs(86400);
 
 /// Batas percobaan bawaan. Semua nilai bisa diubah.
 #[derive(Clone)]
 pub struct RateLimits {
     pub limiter: Arc<dyn RateLimiter>,
-    /// Percobaan password per akun sejak login sukses terakhir. Default 10 per 15 menit.
+    /// Percobaan login gagal sebelum jeda berikutnya. Default 10 per hari. Dihitung per akun untuk
+    /// perangkat yang tidak dikenal, dan per perangkat untuk yang pernah berhasil login.
     pub login: Limit,
-    /// Percobaan login per akun yang masih dianggap wajar. Default 10 per hari. Kelebihannya
-    /// dihitung ke `login_total`. Penyerang yang tetap di bawah angka ini mendapat paling banyak
-    /// 3.650 tebakan setahun per akun.
-    pub login_daily: Limit,
-    /// Batas keras per akun, dihapus oleh login sukses atau reset password. Default 100 per tahun.
-    /// Untuk login hanya menghitung kelebihan dari `login_daily`; untuk konfirmasi ulang dan kode
-    /// TOTP semua percobaan dihitung (batas 100 kegagalan di NIST SP 800-63B-4).
-    pub login_total: Limit,
+    /// Lama jeda pertama, kedua, dan seterusnya; nilai terakhir berlaku untuk selanjutnya. Default 15
+    /// menit, 1 jam, lalu 4 jam. Riwayatnya diingat 7 hari, atau sampai login sukses atau reset
+    /// password. Tebakan tanpa henti mendapat sekitar 60 percobaan sehari per akun.
+    pub login_delays: Vec<Duration>,
+    /// Konfirmasi ulang password, dan kode TOTP. Default 10 per 15 menit.
+    pub confirm: Limit,
+    /// Batas keras untuk hal yang sama, 100 per tahun (NIST SP 800-63B-4). Untuk TOTP hanya kegagalan
+    /// yang dihitung, dan login sukses tidak menghapusnya.
+    pub confirm_total: Limit,
     /// Email verifikasi ke satu alamat tanpa `+tag`, per `AuthConfig::email_verification_ttl`.
     /// Default 2, jadi paling banyak 48 sehari dengan masa berlaku 1 jam.
     ///
@@ -100,6 +104,10 @@ pub struct RateLimits {
     pub email_recovery: Limit,
     /// Untuk `ArgusAuth::throttle_client` (per IP). Default 100 per 15 menit.
     pub client: Limit,
+    /// Tambahan untuk IPv6: satu pelanggan sering menguasai /56 atau /48, yaitu 256 atau 65.536 blok
+    /// /64. Default 300 per 15 menit untuk /56 dan 1.000 untuk /48. Hanya membatasi, tidak mem-ban.
+    pub client_v6_56: Limit,
+    pub client_v6_48: Limit,
     /// `None` = klien hanya dibatasi, tidak pernah di-ban.
     pub client_ban: Option<ClientBan>,
     key: Option<hmac::Key>,
@@ -109,14 +117,17 @@ impl RateLimits {
     pub fn new(limiter: Arc<dyn RateLimiter>) -> Self {
         Self {
             limiter,
-            login: Limit::new(10, MINUTE.saturating_mul(15)),
-            login_daily: Limit::new(10, DAY),
-            login_total: Limit::new(100, YEAR),
+            login: Limit::new(10, DAY),
+            login_delays: [15, 60, 240].map(|m| MINUTE.saturating_mul(m)).to_vec(),
+            confirm: Limit::new(10, MINUTE.saturating_mul(15)),
+            confirm_total: Limit::new(100, YEAR),
             email_verification_max: 2,
             email: Limit::new(1, MINUTE),
             email_daily: Limit::new(5, DAY),
             email_recovery: Limit::new(3, PASSWORD_RESET_TTL),
             client: Limit::new(100, MINUTE.saturating_mul(15)),
+            client_v6_56: Limit::new(300, MINUTE.saturating_mul(15)),
+            client_v6_48: Limit::new(1_000, MINUTE.saturating_mul(15)),
             client_ban: Some(ClientBan::default()),
             key: None,
         }
@@ -158,12 +169,14 @@ impl RateLimits {
     pub(super) fn validate(&self) -> Result<(), ArgusErr> {
         let limits = [
             ("login", self.login),
-            ("login_daily", self.login_daily),
-            ("login_total", self.login_total),
+            ("confirm", self.confirm),
+            ("confirm_total", self.confirm_total),
             ("email", self.email),
             ("email_daily", self.email_daily),
             ("email_recovery", self.email_recovery),
             ("client", self.client),
+            ("client_v6_56", self.client_v6_56),
+            ("client_v6_48", self.client_v6_48),
         ];
         for (name, l) in limits {
             if l.max == 0 || l.window < SECOND {
@@ -174,13 +187,13 @@ impl RateLimits {
             return Err(ArgusErr::operation_ori("RateLimits.email_verification_max must be > 0"));
         }
         // Batas panjang hanya berarti bila jendelanya memang lebih panjang.
-        if self.login.window > self.login_daily.window
-            || self.login_daily.window > self.login_total.window
-            || self.email.window > self.email_daily.window
-        {
+        if self.confirm.window > self.confirm_total.window || self.email.window > self.email_daily.window {
             return Err(ArgusErr::operation_ori(
-                "RateLimits windows must satisfy login <= login_daily <= login_total and email <= email_daily",
+                "RateLimits windows must satisfy confirm <= confirm_total and email <= email_daily",
             ));
+        }
+        if self.login_delays.is_empty() || self.login_delays.iter().any(|d| *d < SECOND || *d > DAY) {
+            return Err(ArgusErr::operation_ori("RateLimits.login_delays needs values between 1 second and 1 day"));
         }
         if self.email_recovery.window > PASSWORD_RESET_TTL {
             return Err(ArgusErr::operation_ori("RateLimits.email_recovery window must be <= 30 minutes, the token lifetime"));
@@ -228,6 +241,13 @@ pub(super) fn client_identity(client: &str) -> String {
         }
         Err(_) => client.to_owned(),
     }
+}
+
+/// Blok /56 dan /48 milik klien IPv6.
+pub(super) fn wider_networks(client: &str) -> Option<[String; 2]> {
+    let ip: std::net::Ipv6Addr = client_identity(client).strip_suffix("/64")?.parse().ok()?;
+    let s = ip.segments();
+    Some([format!("{:x}:{:x}:{:x}:{:x}::/56", s[0], s[1], s[2], s[3] & 0xff00), format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])])
 }
 
 /// Batas jumlah key agar banjir email acak tidak menghabiskan memori.

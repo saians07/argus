@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use jiff::Timestamp;
 use rand::{Rng, distr::Alphanumeric};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode, jwk::{Jwk, ThumbprintHash}};
@@ -26,7 +27,14 @@ pub(super) enum EmailTokenPurpose {
     EmailChange,
     /// Bukti menguasai email akun saat ini, untuk user yang belum punya MFA.
     OwnerProof,
+    /// Bukti baru saja login ulang di IdP, untuk akun tanpa password.
+    SsoReauth,
+    /// Penanda perangkat yang pernah berhasil login. Hanya memberi jatah percobaan sendiri.
+    Device,
 }
+
+/// Masa berlaku penanda perangkat, diperpanjang di setiap login.
+pub(super) const DEVICE_TTL: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct EmailTokenClaims {
@@ -40,6 +48,10 @@ pub(super) struct EmailTokenClaims {
     /// Sesi yang meminta ganti email atau bukti pemilik: permintaannya ikut mati begitu sesi itu berakhir.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
+    /// `SsoReauth`: IdP membuktikan user baru saja login. `Device`: perangkatnya menyelesaikan login
+    /// lengkap, termasuk MFA, bukan hanya reset password.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strong: bool,
     iss: String,
     aud: String,
     pub jti: String,
@@ -90,6 +102,9 @@ fn key_id(key: &DecodingKey) -> Result<String, ArgusErr> {
 
 pub(super) struct JwtManager {
     encoding_key: EncodingKey,
+    /// Untuk semua token selain access token. Terpisah, supaya bocornya private key JWT tidak cukup
+    /// untuk membuat tautan reset password.
+    internal: (EncodingKey, DecodingKey),
     /// Indeks 0 = pasangan key penandatangan; sisanya key lama.
     verifying_keys: Vec<VerifyingKey>,
     access_token_ttl: Duration,
@@ -99,7 +114,7 @@ pub(super) struct JwtManager {
 
 impl JwtManager {
     pub fn new(config: JwtConfig) -> Result<Self, ArgusErr> {
-        let JwtConfig { algorithm, private_key_pem, public_key_pem, previous_keys, access_token_ttl, audience, issuer, .. } = config;
+        let JwtConfig { algorithm, private_key_pem, public_key_pem, previous_keys, internal_key, access_token_ttl, audience, issuer, .. } = config;
         let private = private_key_pem.as_bytes();
         let encoding_key = match algorithm {
             JwtAlgorithm::RS256 | JwtAlgorithm::PS256 => EncodingKey::from_rsa_pem(private),
@@ -107,6 +122,13 @@ impl JwtManager {
             JwtAlgorithm::EdDSA => EncodingKey::from_ed_pem(private),
         }
         .map_err(|e| ArgusErr::operation("Failed to load JWT private key", e))?;
+
+        let internal = STANDARD
+            .decode(internal_key.trim())
+            .ok()
+            .filter(|b| b.len() == 32)
+            .and_then(|b| Some((EncodingKey::from_secret(&b).ok()?, DecodingKey::from_secret(&b).ok()?)))
+            .ok_or_else(|| ArgusErr::operation_ori("JwtConfig.internal_key must be 32 random bytes in base64"))?;
 
         let mut verifying_keys = vec![VerifyingKey::load(&public_key_pem, algorithm)?];
         for old in &previous_keys {
@@ -138,6 +160,7 @@ impl JwtManager {
 
         let manager = Self {
             encoding_key,
+            internal,
             verifying_keys,
             access_token_ttl,
             audience,
@@ -172,14 +195,18 @@ impl JwtManager {
         if header.typ.as_deref() != Some(typ) {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
-        let mut validation = Validation::new(key.algorithm);
+        self.validate(key.algorithm, &key.key, token, audience, leeway)
+    }
+
+    fn validate<T: serde::de::DeserializeOwned>(&self, algorithm: Algorithm, key: &DecodingKey, token: &str, audience: &str, leeway: u64) -> Result<T, ArgusErr> {
+        let mut validation = Validation::new(algorithm);
         validation.validate_exp = true;
         validation.validate_nbf = true;
         validation.leeway = leeway;
         validation.set_required_spec_claims(&["exp", "aud", "iss"]);
         validation.set_audience(&[audience]);
         validation.set_issuer(&[&self.issuer]);
-        decode::<T>(token, &key.key, &validation)
+        decode::<T>(token, key, &validation)
             .map(|d| d.claims)
             .map_err(|_| ArgusErr::UNAUTHENTICATED)
     }
@@ -215,12 +242,15 @@ impl JwtManager {
             EmailTokenPurpose::PasswordReset => "password-reset",
             EmailTokenPurpose::EmailChange => "email-change",
             EmailTokenPurpose::OwnerProof => "owner-proof",
+            EmailTokenPurpose::SsoReauth => "sso-reauth",
+            EmailTokenPurpose::Device => "device",
         };
         format!("{}#{suffix}", self.audience)
     }
 
     /// `password_fingerprint` mengikat token ke password saat ini, dan `session_id` ke satu sesi
     /// (lihat `EmailTokenClaims`).
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_email_token(
         &self,
         purpose: EmailTokenPurpose,
@@ -228,6 +258,7 @@ impl JwtManager {
         email: &str,
         password_fingerprint: Option<String>,
         session_id: Option<String>,
+        strong: bool,
         ttl: Duration,
     ) -> Result<String, ArgusErr> {
         let now = Timestamp::now().as_second() as u64;
@@ -236,18 +267,25 @@ impl JwtManager {
             email: email.to_owned(),
             pwf: password_fingerprint,
             sid: session_id,
+            strong,
             iss: self.issuer.clone(),
             aud: self.email_token_audience(purpose),
             jti: rand::rng().sample_iter(&Alphanumeric).take(24).map(char::from).collect(),
             iat: now,
             exp: now + ttl.as_secs(),
         };
-        self.encode(EMAIL_TYP, &claims)
+        let mut header = Header::new(Algorithm::HS256);
+        header.typ = Some(EMAIL_TYP.to_owned());
+        encode(&header, &claims, &self.internal.0).map_err(|e| ArgusErr::operation("Failed to sign token", e))
     }
 
     /// Tanpa leeway: token email kedaluwarsa tepat waktu.
     pub fn verify_email_token(&self, purpose: EmailTokenPurpose, token: &str) -> Result<EmailTokenClaims, ArgusErr> {
-        self.decode(EMAIL_TYP, token, &self.email_token_audience(purpose), 0)
+        let header = decode_header(token).map_err(|_| ArgusErr::UNAUTHENTICATED)?;
+        if header.typ.as_deref() != Some(EMAIL_TYP) {
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
+        self.validate(Algorithm::HS256, &self.internal.1, token, &self.email_token_audience(purpose), 0)
     }
 
     pub fn audience(&self) -> &str {

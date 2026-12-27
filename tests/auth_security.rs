@@ -242,6 +242,7 @@ fn config(oidc: Option<OidcConfig>) -> AuthConfig {
             session_max_lifetime: Duration::from_secs(86400 * 30),
             audience: "app-a".into(),
             issuer: "argus-test".into(),
+            internal_key: "IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=".into(),
         },
         oidc,
         mfa: None,
@@ -253,6 +254,9 @@ fn config(oidc: Option<OidcConfig>) -> AuthConfig {
             l
         },
         max_concurrent_password_ops: 4,
+        max_public_password_ops_per_minute: u32::MAX,
+        sso_only: false,
+        on_alert: None,
         require_verified_email: false,
         email_verification_ttl: Duration::from_secs(600),
     }
@@ -266,7 +270,7 @@ trait SignIn {
 #[async_trait::async_trait]
 impl SignIn for ArgusAuth<Users, Tokens> {
     async fn signin(&self, email: &str, password: &str) -> Result<TokenPair, ArgusErr> {
-        self.login(email, password).await?.without_mfa()
+        self.login(email, password, None).await?.without_mfa()
     }
 }
 
@@ -380,7 +384,7 @@ async fn a1_pre_hijack_squatter_is_evicted_by_the_real_owner() {
     let attacker = a.signin("victim@corp.id", "attacker-pw-123").await.unwrap();
 
     // pemilik email sungguhan (dibuktikan IdP) masuk: akun diambil alih, bukan ditolak (anti-lockout)
-    let owner = a.oidc_callback("code", "S", &session()).await.unwrap();
+    let owner = a.oidc_callback("code", "S", &session(), None).await.unwrap();
     assert!(a.verify_token(&owner.login.without_mfa().unwrap().access_token).is_ok());
 
     assert_eq!(code(a.signin("victim@corp.id", "attacker-pw-123").await), 401, "password penyerang harus mati");
@@ -393,26 +397,26 @@ async fn a2_unverified_idp_email_cannot_take_over_account() {
     let (c, _) = idp(claims("attacker", "admin@corp.id", false), "N").await;
     let (a, _, _) = mk(Some(c)).await;
     a.register("admin@corp.id", "strong-owner-pw-1", "Admin").await.unwrap();
-    assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
+    assert_eq!(code(a.oidc_callback("code", "S", &session(), None).await), 403);
 }
 
 #[tokio::test]
 async fn a3_no_auto_provisioning_by_default_and_domain_enforced() {
     let (c, _) = idp(claims("rnd", "stranger@gmail.com", true), "N").await;
     let (a, u, _) = mk(Some(c)).await;
-    assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
+    assert_eq!(code(a.oidc_callback("code", "S", &session(), None).await), 403);
     assert_eq!(u.len(), 0);
 
     let (c, _) = idp(claims("rnd", "stranger@gmail.com", true), "N").await;
     let (a, u, _) = mk(Some(c.with_allowed_domains(vec!["corp.id".into()]).with_auto_provision(true))).await;
-    assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
+    assert_eq!(code(a.oidc_callback("code", "S", &session(), None).await), 403);
     assert_eq!(u.len(), 0);
 
     let mut emp = claims("emp", "emp@corp.id", true);
     emp["auth_time"] = 1_798_267_845.into();
     let (c, _) = idp(emp, "N").await;
     let (a, u, _) = mk(Some(c.with_allowed_domains(vec!["corp.id".into()]).with_auto_provision(true))).await;
-    let login = a.oidc_callback("code", "S", &session()).await.unwrap();
+    let login = a.oidc_callback("code", "S", &session(), None).await.unwrap();
     assert_eq!(login.auth_context.auth_time, Some(Timestamp::from_second(1_798_267_845).unwrap()));
     assert!(u.rows.lock().unwrap()[0].email_verified);
 }
@@ -547,20 +551,20 @@ async fn b2_jwks_rotation_does_not_break_sso() {
         .with_allowed_domains(vec!["corp.id".into()])
         .with_jwks_refresh_cooldown(Duration::from_secs(1));
     let (a, _, _) = mk(Some(c)).await;
-    assert!(a.oidc_callback("code", "S", &session()).await.is_ok());
+    assert!(a.oidc_callback("code", "S", &session(), None).await.is_ok());
     st.lock().unwrap().key = "idp2"; // IdP merotasi key
     tokio::time::sleep(Duration::from_millis(1100)).await; // lewati jedanya
-    assert!(a.oidc_callback("code", "S", &session()).await.is_ok(), "harus refresh JWKS lalu berhasil");
+    assert!(a.oidc_callback("code", "S", &session(), None).await.is_ok(), "harus refresh JWKS lalu berhasil");
 }
 
 #[tokio::test]
 async fn b2b_forced_jwks_refresh_is_rate_limited() {
     let (c, st) = idp(claims("v", "v@corp.id", true), "N").await;
     let (a, _, _) = mk(Some(c.with_auto_provision(true).with_allowed_domains(vec!["corp.id".into()]))).await;
-    assert!(a.oidc_callback("code", "S", &session()).await.is_ok());
+    assert!(a.oidc_callback("code", "S", &session(), None).await.is_ok());
     st.lock().unwrap().key = "idp2";
     // cooldown default 60 detik: kegagalan verifikasi tidak boleh memicu fetch JWKS tanpa batas
-    assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 401);
+    assert_eq!(code(a.oidc_callback("code", "S", &session(), None).await), 401);
 }
 
 #[tokio::test]
@@ -570,7 +574,7 @@ async fn b6_google_hd_claim_is_enforced_end_to_end() {
     // akun pribadi ber-email @corp.id: tidak ada klaim hd -> ditolak
     let (c, _) = idp(claims("ex", "ex@corp.id", true), "N").await;
     let (a, u, _) = mk(Some(corp(c))).await;
-    assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
+    assert_eq!(code(a.oidc_callback("code", "S", &session(), None).await), 403);
     assert_eq!(u.len(), 0);
 
     // hd domain lain -> ditolak
@@ -578,14 +582,14 @@ async fn b6_google_hd_claim_is_enforced_end_to_end() {
     cl["hd"] = "evil.com".into();
     let (c, _) = idp(cl, "N").await;
     let (a, _, _) = mk(Some(corp(c))).await;
-    assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
+    assert_eq!(code(a.oidc_callback("code", "S", &session(), None).await), 403);
 
     // Workspace sah -> diterima
     let mut cl = claims("emp", "emp@corp.id", true);
     cl["hd"] = "CORP.id".into();
     let (c, _) = idp(cl, "N").await;
     let (a, u, _) = mk(Some(corp(c))).await;
-    assert!(a.oidc_callback("code", "S", &session()).await.is_ok());
+    assert!(a.oidc_callback("code", "S", &session(), None).await.is_ok());
     assert_eq!(u.len(), 1);
 }
 
@@ -598,18 +602,50 @@ async fn b3_pkce_s256_sent_and_verifier_used() {
     assert!(url.contains("code_challenge_method=S256"), "{url}");
     assert!(url.contains(&format!("state={}", s.csrf_state)));
     assert!(!s.pkce_verifier.is_empty() && !s.nonce.is_empty());
-    a.oidc_callback("code", "S", &session()).await.unwrap();
+    a.oidc_callback("code", "S", &session(), None).await.unwrap();
     assert!(st.lock().unwrap().saw_pkce_verifier, "token request wajib membawa code_verifier");
+}
+
+#[tokio::test]
+async fn sso_reauthentication_end_to_end() {
+    let (c, st) = idp(claims("v", "v@corp.id", true), "N").await;
+    let (a, _, _) = mk(Some(c.with_auto_provision(true).with_allowed_domains(vec!["corp.id".into()]))).await;
+    let t = a.oidc_callback("code", "S", &session(), None).await.unwrap().login.without_mfa().unwrap();
+    let at = &t.access_token;
+
+    let (url, real) = a.oidc_reauth_url(at).await.unwrap();
+    assert!(url.contains("prompt=login") && url.contains("max_age=0"), "{url}");
+    assert!(url.contains(&format!("state={}", real.csrf_state())));
+    assert!(!a.oidc_authorization_url().await.unwrap().0.contains("prompt="), "login biasa tidak dipaksa");
+
+    // IdP palsu memakai nonce tetap
+    let mut v = serde_json::to_value(&real).unwrap();
+    v["session"] = serde_json::to_value(session()).unwrap();
+    let reauth: OidcReauth = serde_json::from_value(v).unwrap();
+    assert_eq!(code(a.oidc_reauth_finish(at, "code", "WRONG", &reauth).await), 401);
+    let now = Timestamp::now().as_second();
+    for (auth_time, want) in [(None, 403), (Some(now - 3600), 403), (Some(now), 200)] {
+        let mut c = claims("v", "v@corp.id", true);
+        if let Some(t) = auth_time {
+            c["auth_time"] = t.into();
+        }
+        st.lock().unwrap().claims = c;
+        let proof = Reauth::Sso(a.oidc_reauth_finish(at, "code", "S", &reauth).await.unwrap());
+        assert_eq!(a.confirm_action(at, proof, None).await.map_or_else(|e| e.error_code(), |_| 200), want, "{auth_time:?}");
+    }
+    // dimulai dari sesi lain
+    let other = a.oidc_callback("code", "S", &session(), None).await.unwrap().login.without_mfa().unwrap();
+    assert_eq!(code(a.oidc_reauth_finish(&other.access_token, "code", "S", &reauth).await), 401);
 }
 
 #[tokio::test]
 async fn safe_state_nonce_and_sso_password_login() {
     let (c, _) = idp(claims("v", "v@corp.id", true), "N").await;
     let (a, _, _) = mk(Some(c.with_auto_provision(true).with_allowed_domains(vec!["corp.id".into()]))).await;
-    assert_eq!(code(a.oidc_callback("code", "WRONG-STATE", &session()).await), 401);
+    assert_eq!(code(a.oidc_callback("code", "WRONG-STATE", &session(), None).await), 401);
     let bad_nonce = OidcSession { nonce: "WRONG".into(), ..session() };
-    assert_eq!(code(a.oidc_callback("code", "S", &bad_nonce).await), 401);
-    a.oidc_callback("code", "S", &session()).await.unwrap();
+    assert_eq!(code(a.oidc_callback("code", "S", &bad_nonce, None).await), 401);
+    a.oidc_callback("code", "S", &session(), None).await.unwrap();
     assert_eq!(code(a.signin("v@corp.id", "").await), 400);
     assert_eq!(code(a.signin("v@corp.id", PW).await), 401); // user SSO tidak punya password
 }

@@ -40,6 +40,11 @@ enum Bug {
     RehashRevokes,
     EmailKeepsSso,
     EmailKeepsSessions,
+    EmailBlockedByUnverified,
+    EmailTakesVerified,
+    EmailTakesInactive,
+    EmailReleasesOnFailure,
+    EmailReleaseKeepsSessions,
     OffboardDropsIdentity,
     OffboardKeepsSessions,
     OffboardKeepsMfa,
@@ -86,7 +91,7 @@ impl Db {
             return Err(ArgusErr::BADREQUEST);
         }
         let u = AuthUser {
-            id: self.users.len() as i64 + 1,
+            id: self.users.last().map_or(1, |u| u.id + 1),
             email: email.into(),
             fullname: name.into(),
             is_active: true,
@@ -240,10 +245,28 @@ impl UserRepository for Memory {
     }
     async fn change_email(&self, id: i64, email: &str, hash: &str, new: &str) -> Result<bool, ArgusErr> {
         let mut db = self.db.lock().unwrap();
-        if db.users.iter().any(|u| u.id != id && u.email.eq_ignore_ascii_case(new)) {
+        let holder = db.users.iter().find(|u| u.id != id && u.email.eq_ignore_ascii_case(new)).cloned();
+        let released = holder.as_ref().filter(|h| !h.email_verified && (h.is_active || self.is(EmailTakesInactive)) && !self.is(EmailBlockedByUnverified)).map(|h| h.id);
+        if holder.is_some() && released.is_none() && !(self.is(EmailTakesVerified) && holder.as_ref().is_some_and(|h| h.email_verified)) {
             return Err(ArgusErr::BADREQUEST);
         }
-        let Some(u) = db.active(id).filter(|u| u.email == email && u.password_hash == hash) else { return Ok(false) };
+        let released = holder.map(|h| h.id);
+        let release = |db: &mut Db| {
+            if let Some(r) = released {
+                db.users.retain(|u| u.id != r);
+                if !self.is(EmailReleaseKeepsSessions) {
+                    db.revoke(|_, u| u == r, true);
+                }
+            }
+        };
+        if self.is(EmailReleasesOnFailure) {
+            release(&mut db);
+        }
+        if db.active(id).filter(|u| u.email == email && u.password_hash == hash).is_none() {
+            return Ok(false);
+        }
+        release(&mut db);
+        let u = db.active(id).unwrap();
         u.email = new.into();
         u.email_verified = true;
         if !self.is(EmailKeepsSso) {
@@ -452,6 +475,11 @@ async fn every_violation_is_caught() {
         (RehashRevokes, "replace_password_hash tidak boleh mencabut sesi"),
         (EmailKeepsSso, "change_email harus melepas SEMUA identitas SSO"),
         (EmailKeepsSessions, "change_email harus mencabut"),
+        (EmailBlockedByUnverified, "belum terverifikasi harus bisa diambil"),
+        (EmailTakesVerified, "email milik akun lain harus error"),
+        (EmailTakesInactive, "alamat milik akun nonaktif harus error"),
+        (EmailReleasesOnFailure, "yang batal tidak boleh menghapus pemegang"),
+        (EmailReleaseKeepsSessions, "harus mencabut sesi akun yang alamatnya"),
         (OffboardDropsIdentity, "find_by_identity setelah offboard"),
         (OffboardKeepsSessions, "offboard harus mencabut"),
         (OffboardKeepsMfa, "offboard harus menghapus semua faktor MFA"),

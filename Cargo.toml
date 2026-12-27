@@ -43,3 +43,9 @@ tokio = { version = "1", features = ["full", "test-util"] }
 rsa = { version = "0.9", features = ["pem"] }
 aws-lc-rs = "1"
 webauthn-authenticator-rs = { version = "0.6", default-features = false, features = ["softpasskey"] }
+
+# Argon2 tanpa optimasi puluhan kali lebih lambat, sampai tes paralel melewati batas antreannya.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
