@@ -211,7 +211,7 @@ pub fn verify_dummy(password: &str) {
 /// Izin semaphore dipindahkan KE DALAM closure blocking: jika request dibatalkan (klien putus)
 /// pekerjaan yang sudah berjalan tetap memegang izinnya sampai selesai, sehingga batas
 /// konkurensi tidak bisa ditembus dengan membatalkan request.
-async fn run_limited<T, F>(limits: &[&Arc<Semaphore>], work: F) -> Result<T, ArgusErr>
+async fn run_limited<T, F>(limits: &[Arc<Semaphore>], work: F) -> Result<T, ArgusErr>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -230,21 +230,21 @@ where
 
 /// `lane` adalah semua semaphore yang harus dilewati, dari yang paling sempit: yang mengantre di jalur
 /// sempit tidak memegang izin bersama. Lihat `ArgusAuth::lane`.
-pub async fn hash_async(lane: &[&Arc<Semaphore>], password: String) -> Result<String, ArgusErr> {
+pub async fn hash_async(lane: &[Arc<Semaphore>], password: String) -> Result<String, ArgusErr> {
     run_limited(lane, move || hash(&password)).await?
 }
 
-pub async fn rehash_async(lane: &[&Arc<Semaphore>], password: String, params: Params) -> Result<String, ArgusErr> {
+pub async fn rehash_async(lane: &[Arc<Semaphore>], password: String, params: Params) -> Result<String, ArgusErr> {
     run_limited(lane, move || hash_with(&password, params)).await?
 }
 
-pub async fn verify_async(lane: &[&Arc<Semaphore>], password: String, hash: String) -> Result<bool, ArgusErr> {
+pub async fn verify_async(lane: &[Arc<Semaphore>], password: String, hash: String) -> Result<bool, ArgusErr> {
     run_limited(lane, move || verify(&password, &hash)).await?
 }
 
 /// Error antrian (503) WAJIB diteruskan: kalau ditelan, saat pool penuh email tak dikenal dijawab
 /// 401 sementara email terdaftar dijawab 503.
-pub async fn verify_dummy_async(lane: &[&Arc<Semaphore>], password: String) -> Result<(), ArgusErr> {
+pub async fn verify_dummy_async(lane: &[Arc<Semaphore>], password: String) -> Result<(), ArgusErr> {
     run_limited(lane, move || verify_dummy(&password)).await
 }
 
@@ -350,7 +350,7 @@ mod tests {
         for _ in 0..10 {
             let limit = limit.clone();
             let task = tokio::spawn(async move {
-                let _ = run_limited(&[&limit], || {
+                let _ = run_limited(&[limit], || {
                     let now = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
                     PEAK.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(60));

@@ -29,6 +29,8 @@ pub(super) enum EmailTokenPurpose {
     OwnerProof,
     /// Bukti baru saja login ulang di IdP, untuk akun tanpa password.
     SsoReauth,
+    /// Tautan "bukan saya" di email pemberitahuan faktor MFA pertama. `pwf` memuat hash id faktornya.
+    CancelMfa,
     /// Penanda perangkat yang pernah berhasil login. Hanya memberi jatah percobaan sendiri.
     Device,
 }
@@ -243,6 +245,7 @@ impl JwtManager {
             EmailTokenPurpose::EmailChange => "email-change",
             EmailTokenPurpose::OwnerProof => "owner-proof",
             EmailTokenPurpose::SsoReauth => "sso-reauth",
+            EmailTokenPurpose::CancelMfa => "cancel-mfa",
             EmailTokenPurpose::Device => "device",
         };
         format!("{}#{suffix}", self.audience)

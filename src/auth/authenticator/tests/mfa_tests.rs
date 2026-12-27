@@ -1351,3 +1351,105 @@ async fn a_stale_idp_session_needs_an_argus_factor() {
     let c = a.mfa_challenge(at).await.unwrap().unwrap();
     assert!(a.confirm_action(at, &reauth, Some(&totp(&c.token, &totp_code(&e.secret)))).await.is_ok());
 }
+
+#[tokio::test]
+async fn a_first_factor_holds_withdrawals_and_can_be_cancelled_by_mail() {
+    let (a, store, t) = setup().await;
+    let at = &t.access_token;
+    let e = a.begin_totp_enrollment(at, PW, Some(&a.email_proof(at).await)).await.unwrap();
+    assert!(!a.security_hold(1).await.unwrap(), "belum ada yang berubah");
+    let done = a.finish_totp_enrollment(at, &e.token, &totp_code(&e.secret), "HP pencuri").await.unwrap();
+    assert!(a.security_hold(1).await.unwrap());
+    assert!(!serde_json::to_string(&done).unwrap().contains("cancel"), "tidak boleh keluar lewat respons HTTP");
+    let cancel = done.cancel_token.unwrap();
+    let thief = done.session.unwrap();
+    next_step(&store);
+
+    // faktor berikutnya dibuktikan dengan faktor yang ada
+    let c = a.mfa_challenge(&thief.access_token).await.unwrap().unwrap();
+    let e2 = a.begin_totp_enrollment(&thief.access_token, PW, Some(&totp(&c.token, &totp_code(&e.secret)))).await.unwrap();
+    let second = a.finish_totp_enrollment(&thief.access_token, &e2.token, &totp_code(&e2.secret), "B").await.unwrap();
+    assert!(second.cancel_token.is_none());
+
+    for bad in [thief.device_token.as_deref().unwrap(), &thief.access_token, "x"] {
+        assert_eq!(code(a.cancel_first_mfa(bad).await), 401);
+    }
+    for s in ["hold", "hold-spare"] {
+        a.rate_limits.limiter.clear(&a.rate_limits.key(s, "1")).await.unwrap();
+    }
+    assert_eq!(a.cancel_first_mfa(&cancel).await.unwrap(), 1);
+    assert!(a.mfa_status(1).await.unwrap().factors.is_empty());
+    assert_eq!(code(a.verify_token_strict(&thief.access_token).await), 401);
+    assert!(a.security_hold(1).await.unwrap(), "dimulai lagi");
+    assert_eq!(code(a.cancel_first_mfa(&cancel).await), 401, "sekali pakai");
+
+    // tautan lama tidak menghapus faktor yang didaftarkan sesudahnya
+    let mut t = a.signin(MAIL, PW).await.unwrap();
+    enroll_totp(&a, &store, &mut t).await;
+    assert_eq!(code(a.cancel_first_mfa(&cancel).await), 401);
+    assert_eq!(a.mfa_status(1).await.unwrap().factors.len(), 1);
+}
+
+#[tokio::test]
+async fn a_reset_with_mfa_does_not_hold_withdrawals() {
+    let (a, store, mut t) = setup().await;
+    enroll_totp(&a, &store, &mut t).await;
+    for s in ["hold", "hold-spare"] {
+        a.rate_limits.limiter.clear(&a.rate_limits.key(s, "1")).await.unwrap();
+    }
+    let r = a.request_password_reset(MAIL).await.unwrap().unwrap();
+    a.reset_password(&r, "another-long-password").await.unwrap();
+    assert!(!a.security_hold(1).await.unwrap(), "faktornya tetap diminta saat withdraw");
+}
+
+/// Menghitung peringatan; pesannya tidak punya `event`.
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct V<'a>(&'a mut Vec<String>);
+        impl tracing::field::Visit for V<'_> {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                if f.name() == "message" {
+                    self.0.push(format!("{v:?}"));
+                }
+            }
+        }
+        event.record(&mut V(&mut self.0.lock().unwrap()));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn risky_settings_are_reported_at_startup() {
+    drop(capture_events()); // subscriber kedua yang permanen, lihat `capture_events`
+    let start = async |sso_only: bool, checker: bool| {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(Warnings(log.clone()));
+        let mut c = config(&keys().a_priv, &keys().a_pub, "app-a", 900);
+        c.sso_only = sso_only;
+        if checker {
+            c.password = c.password.with_breach_checker(crate::auth::HibpChecker::new().unwrap());
+        }
+        // issuer yang tidak bisa dihubungi: peringatannya harus sudah tertulis sebelum itu
+        let mut o = OidcConfig::google("id".into(), "s".into(), "https://x.example/cb".into()).with_required_amr(vec!["mfa".into()]);
+        o.issuer_url = "http://127.0.0.1:1".into();
+        c.oidc = Some(o);
+        assert!(ArgusAuth::new(c, Users::default(), Tokens::default()).await.is_err());
+        drop(guard);
+        let log = log.lock().unwrap();
+        ["breach_checker", "required_amr"].map(|w| log.iter().any(|m| m.contains(w)))
+    };
+    assert_eq!(start(false, false).await, [true, true]);
+    assert_eq!(start(false, true).await, [false, true]);
+    assert_eq!(start(true, false).await, [false, false]);
+}

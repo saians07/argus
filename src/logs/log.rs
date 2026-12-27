@@ -35,6 +35,13 @@ pub fn start_tracing(query: &str) {
         .try_init();
 }
 
+/// Delapan karakter pertama, atau seluruhnya bila lebih pendek. Id sering datang dari header klien, jadi
+/// isinya tidak boleh bisa membuat panic.
+#[doc(hidden)]
+pub fn short_id(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(end, _)| &id[..end])
+}
+
 #[macro_export]
 macro_rules! log_info {
     ($($arg:tt)*) => {
@@ -66,32 +73,28 @@ macro_rules! log_error {
 #[macro_export]
 macro_rules! log_info_with_ids {
     ($request_id:expr, $($arg:tt)*) => {
-        let short_id = &$request_id.as_str()[..8];
-        $crate::tracing::info!("[{}] {}", short_id, format!($($arg)*))
+        $crate::tracing::info!("[{}] {}", $crate::logs::log::short_id($request_id.as_str()), format!($($arg)*))
     };
 }
 
 #[macro_export]
 macro_rules! log_warning_with_ids {
     ($request_id:expr, $($arg:tt)*) => {
-        let short_id = &$request_id.as_str()[..8];
-        $crate::tracing::warn!("[{}] {}", short_id, format!($($arg)*))
+        $crate::tracing::warn!("[{}] {}", $crate::logs::log::short_id($request_id.as_str()), format!($($arg)*))
     };
 }
 
 #[macro_export]
 macro_rules! log_debug_with_ids {
     ($request_id:expr, $($arg:tt)*) => {
-        let short_id = &$request_id.as_str()[..8];
-        $crate::tracing::debug!("[{}] {}", short_id, format!($($arg)*))
+        $crate::tracing::debug!("[{}] {}", $crate::logs::log::short_id($request_id.as_str()), format!($($arg)*))
     };
 }
 
 #[macro_export]
 macro_rules! log_error_with_ids {
     ($request_id:expr, $($arg:tt)*) => {
-        let short_id = &$request_id.as_str()[..8];
-        $crate::tracing::error!("[{}] {}", short_id, format!($($arg)*))
+        $crate::tracing::error!("[{}] {}", $crate::logs::log::short_id($request_id.as_str()), format!($($arg)*))
     };
 }
 
@@ -105,6 +108,18 @@ mod tests {
         time::FormatTime::format_time(&LocalTimer, &mut format::Writer::new(&mut out)).unwrap();
         let shape: String = out.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
         assert_eq!(shape, "00:00:00.000", "{out}");
+    }
+
+    #[test]
+    fn any_request_id_can_be_logged() {
+        for (id, want) in [("", ""), ("abc", "abc"), ("a1b2c3d4", "a1b2c3d4"), ("a1b2c3d4e5", "a1b2c3d4"), ("aaaaaaa\u{e9}b", "aaaaaaa\u{e9}")] {
+            assert_eq!(short_id(id), want);
+            let id = id.to_string();
+            crate::log_info_with_ids!(id, "n {}", 1);
+            crate::log_warning_with_ids!(id, "n {}", 1);
+            crate::log_debug_with_ids!(id, "n {}", 1);
+            crate::log_error_with_ids!(id, "n {}", 1);
+        }
     }
 
     #[test]

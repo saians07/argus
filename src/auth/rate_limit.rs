@@ -84,6 +84,13 @@ pub struct RateLimits {
     /// Batas keras untuk hal yang sama, 100 per tahun (NIST SP 800-63B-4). Untuk TOTP hanya kegagalan
     /// yang dihitung, dan login sukses tidak menghapusnya.
     pub confirm_total: Limit,
+    /// Semua konfirmasi password per user, termasuk yang berhasil, dan login per perangkat yang dikenal.
+    /// Default 30 per 15 menit. Keduanya memakai kapasitas Argon2 yang dicadangkan, jadi satu akun
+    /// tidak boleh memakainya tanpa batas. Konfirmasi lalu dijawab 429; login diperlakukan seperti dari
+    /// perangkat tak dikenal.
+    pub password_ops: Limit,
+    /// Lama `ArgusAuth::security_hold` bernilai `true`. Default 24 jam, 1 jam sampai 7 hari.
+    pub security_hold: Duration,
     /// Email verifikasi ke satu alamat tanpa `+tag`, per `AuthConfig::email_verification_ttl`.
     /// Default 2, jadi paling banyak 48 sehari dengan masa berlaku 1 jam.
     ///
@@ -121,6 +128,8 @@ impl RateLimits {
             login_delays: [15, 60, 240].map(|m| MINUTE.saturating_mul(m)).to_vec(),
             confirm: Limit::new(10, MINUTE.saturating_mul(15)),
             confirm_total: Limit::new(100, YEAR),
+            password_ops: Limit::new(30, MINUTE.saturating_mul(15)),
+            security_hold: DAY,
             email_verification_max: 2,
             email: Limit::new(1, MINUTE),
             email_daily: Limit::new(5, DAY),
@@ -171,6 +180,7 @@ impl RateLimits {
             ("login", self.login),
             ("confirm", self.confirm),
             ("confirm_total", self.confirm_total),
+            ("password_ops", self.password_ops),
             ("email", self.email),
             ("email_daily", self.email_daily),
             ("email_recovery", self.email_recovery),
@@ -194,6 +204,9 @@ impl RateLimits {
         }
         if self.login_delays.is_empty() || self.login_delays.iter().any(|d| *d < SECOND || *d > DAY) {
             return Err(ArgusErr::operation_ori("RateLimits.login_delays needs values between 1 second and 1 day"));
+        }
+        if self.security_hold < MINUTE.saturating_mul(60) || self.security_hold > DAY.saturating_mul(7) {
+            return Err(ArgusErr::operation_ori("RateLimits.security_hold must be between 1 hour and 7 days"));
         }
         if self.email_recovery.window > PASSWORD_RESET_TTL {
             return Err(ArgusErr::operation_ori("RateLimits.email_recovery window must be <= 30 minutes, the token lifetime"));

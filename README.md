@@ -137,7 +137,7 @@ log_info!("server started on port {}", 8080);
 log_warn!("retrying in {}s", delay);
 log_error!("job failed: {}", err);
 
-// with a request ID prefix (uses first 8 chars)
+// with a request ID prefix (uses first 8 chars, or all of a shorter ID)
 log_info_with_ids!(request_id, "processing item {}", id);
 ```
 
@@ -371,7 +371,7 @@ Kebijakan akun SSO:
 - untuk Google, pencocokan ke akun lokal lewat email hanya dilakukan bila Google berwenang atas alamat itu: `hd` sama dengan domain email (atau terdaftar di `allowed_domains`), atau alamatnya `@gmail.com`. Berlaku juga saat `allowed_domains` kosong. Akun Google pribadi beralamat `@corp.id` ditolak (403), jadi mantan karyawan tidak bisa mengambil alih akun;
 - menautkan identitas ke akun terverifikasi juga **menghapus password lama dan mencabut semua sesi**, supaya penyerang yang mendaftar lebih dulu tidak tetap punya akses. Bila akunnya memakai MFA, semua itu baru terjadi setelah `complete_mfa` berhasil, walau `outcome` sudah bernilai `Linked`;
 - akun baru **tidak** dibuat otomatis secara default. Aktifkan dengan `OidcConfig::google(..).with_allowed_domains(vec!["corp.id".into()]).with_auto_provision(true)` — auto-provisioning mewajibkan daftar domain;
-- `SsoLogin::auth_context` memuat `acr`, `amr`, dan `auth_time` bila IdP mengirimnya. `with_required_amr(vec!["mfa".into()])` menolak login tanpa MFA. Secara bawaan Google tidak mengirim `amr`, jadi opsi ini ditolak saat startup untuk Google; wajibkan 2-Step Verification di admin Workspace;
+- `SsoLogin::auth_context` memuat `acr`, `amr`, dan `auth_time` bila IdP mengirimnya. `with_required_amr(vec!["mfa".into()])` menolak login SSO tanpa MFA. Tanpa `sso_only: true` syarat ini bisa dilewati dengan login password, juga oleh akun SSO yang membuat password lewat reset; Argus mencatat peringatan saat startup. Secara bawaan Google tidak mengirim `amr`, jadi opsi ini ditolak saat startup untuk Google; wajibkan 2-Step Verification di admin Workspace;
 - gerbang `email_verified` dan `allowed_domains` dicek sebelum login lewat identitas yang sudah tertaut: user yang email IdP-nya berubah domain atau jadi tidak terverifikasi akan ditolak (fail-closed).
 
 **Keamanan bawaan:**
@@ -383,6 +383,7 @@ Kebijakan akun SSO:
   | Login dari perangkat tak dikenal, per akun | setiap 10 kegagalan ada jeda: 15 menit, 1 jam, lalu 4 jam (sekitar 60 tebakan sehari) |
   | Login dari perangkat yang pernah berhasil login, per perangkat | sama, dengan hitungan sendiri |
   | Konfirmasi password dan percobaan reset, per user | 10 per 15 menit, 100 per tahun |
+  | Semua konfirmasi password per user, juga yang berhasil, dan login per perangkat yang dikenal | 30 per 15 menit; konfirmasi lalu 429, login turun ke jalur perangkat tak dikenal |
   | Kode TOTP di login, per user | 10 per 15 menit, 100 **kegagalan** per tahun; login pemilik tidak menghapusnya |
   | Kode TOTP dari perangkat yang pernah menyelesaikan MFA, atau di konfirmasi, per perangkat atau sesi | sama, dengan hitungan sendiri |
   | `throttle_client` | 100 per 15 menit per IPv4 atau /64; IPv6 juga 300 per /56 dan 1.000 per /48 |
@@ -392,6 +393,8 @@ Kebijakan akun SSO:
   | Email reset dan bukti pemilik | 3 per 30 menit per akun, terpisah dari yang lain |
 
 - **Perangkat yang dikenal.** Setiap login memberi `TokenPair::device_token`. Kirim lagi ke `login` dan `oidc_callback`: orang luar yang menebak password akun itu tidak bisa menahan perangkat ini, dan serangan ke server tidak menghabiskan kapasitasnya. Token ini bukan kredensial: password dan MFA tetap diminta. Dari perangkat baru, login yang sedang ditebak orang lain bisa tertahan sampai 4 jam; reset password membukanya dan langsung memberi `device_token`.
+- **Satu operasi Argon2 berjalan per user** di kapasitas yang dicadangkan, jadi satu akun tidak bisa memenuhinya sendirian. Permintaan berikutnya dari akun yang sama mengantre, paling lama 10 detik.
+- **Masa tahan withdraw** (`security_hold`): `true` selama 24 jam (`RateLimits::security_hold`) sejak faktor MFA pertama didaftarkan, atau sejak password direset, email diganti, dan SSO ditautkan pada akun tanpa MFA. Aplikasi yang memeriksanya, lihat Langkah 6.
 - Selama jeda, password salah tetap dijawab 429 walau pemilik akun sudah login atau reset, supaya penebak tidak tahu. Reset password juga membuka kunci TOTP di login, paling banyak 3 kali setahun. **Ban per IP** (`client_ban`): percobaan ke-300 dalam 15 menit mem-ban IP selama 1 hari, lalu 7 hari, lalu permanen; buka dengan `unban_client`. Batas /56 dan /48 tidak pernah mem-ban. Ambil IP dari proxy tepercaya, bukan `X-Forwarded-For` mentah. `in_memory()` hilang saat restart, tidak dibagi antar instance, dan hitungannya bisa diusir dengan membanjiri key: untuk produksi pakai `IrisRateLimiter`. Dengan `with_key`, email dan IP di tabel limiter dan di log disamarkan dengan HMAC, bukan SHA-256 biasa.
 - **Log keamanan** di target tracing `argus::security` (login sukses/gagal, throttle, reuse token, reset, ganti password/email, SSO), hanya dengan id user. Penyimpanan dan alert di sisi aplikasi.
 - Password baru tidak boleh sama dengan yang lama (400), di `change_password` maupun `reset_password`.
@@ -432,15 +435,15 @@ Argus tidak menangani HTTP dan tidak mengirim email. Perlindungan di bawah ini *
 | 2 | `IrisRateLimiter`, bukan hitungan di memori | [1](#langkah-1-konfigurasi) |
 | 3 | `RATE_LIMIT_KEY` lewat `with_key`. `audience`, key JWT, dan `INTERNAL_KEY` berbeda untuk setiap aplikasi, disimpan di secret manager. Untuk `MFA_KEY` dan `RATE_LIMIT_KEY`, lihat catatan database bersama | [1](#langkah-1-konfigurasi) |
 | 4 | TLS ke database tetap `verify-full` | [1](#langkah-1-konfigurasi) |
-| 5 | IP klien diambil dari proxy tepercaya, lalu `throttle_client` di setiap endpoint tanpa login (kecuali refresh dan logout) | [2](#langkah-2-ip-klien-dan-error) |
+| 5 | IP klien diambil dari proxy tepercaya, lalu `throttle_client` di setiap endpoint tanpa login (kecuali refresh dan logout) dan setiap endpoint yang meminta konfirmasi | [2](#langkah-2-ip-klien-dan-error) |
 | 6 | Respons HTTP identik untuk register dan lupa password, email dikirim di background | [3](#langkah-3-registrasi-dan-reset-password) |
 | 7 | Tangani `MfaRequired`, simpan refresh token dan `device_token` di cookie `HttpOnly`, dan kirim `device_token` di setiap login | [4](#langkah-4-login-refresh-dan-mfa) |
 | 8 | Hanya satu refresh berjalan dalam satu waktu di sisi klien | [4](#langkah-4-login-refresh-dan-mfa) |
 | 9 | Sediakan TOTP dan passkey (opsional bagi user), dan arahkan user ke sana bila `recommend_mfa` | [5](#langkah-5-pendaftaran-mfa) |
-| 10 | `confirm_action` untuk withdraw dan perintah sensitif lain, termasuk perintah admin | [6](#langkah-6-perintah-sensitif) |
+| 10 | `confirm_action` untuk withdraw dan perintah sensitif lain, termasuk perintah admin, lalu `security_hold` sebelum withdraw | [6](#langkah-6-perintah-sensitif) |
 | 11 | Bersihkan data aplikasi saat `SsoOutcome::Reclaimed`, dan ulangi sampai berhasil | [7](#langkah-7-sso) |
 | 12 | `offboard_user` untuk orang yang keluar, `unban_client` dan `reset_mfa` untuk admin | [8](#langkah-8-endpoint-admin) |
-| 13 | Beri tahu pemilik akun saat password, email, atau MFA berubah, dan lewat `on_alert` saat password-nya benar tetapi MFA-nya gagal | [9](#langkah-9-pemberitahuan-ke-user) |
+| 13 | Beri tahu pemilik akun saat password, email, atau MFA berubah, sertakan tautan pembatalan untuk faktor MFA pertama, dan lewat `on_alert` saat password-nya benar tetapi MFA-nya gagal | [9](#langkah-9-pemberitahuan-ke-user) |
 | 14 | Jadwalkan `purge_expired()` dan `purge_unverified()` | [10](#langkah-10-pembersihan-terjadwal) |
 | 15 | Simpan log `argus::security` dan pasang alert | [11](#langkah-11-log-dan-alert) |
 | 16 | Wajibkan MFA untuk admin, dan daftarkan sebelum hak adminnya diberikan | [8](#langkah-8-endpoint-admin) |
@@ -448,9 +451,11 @@ Argus tidak menangani HTTP dan tidak mengirim email. Perlindungan di bawah ini *
 Contoh memakai axum 0.8 dan Iris. Fungsi berikut milik aplikasi Anda:
 
 - `deliver` (kirim email), `is_admin`, `run_withdraw`, dan `delete_app_data`;
+- `notify_with_link(user_id, subject, body)`: seperti `notify`, dengan isi tambahan;
 - `notify(user_id, subject)`: kirim pemberitahuan keamanan ke email user itu di background, lengkap dengan cara melapor bila bukan dia pelakunya (langkah 9);
 - `save_sso(session)` dan `take_sso(state)`: simpan `OidcSession` di server paling lama 10 menit dengan `csrf_state` sebagai kuncinya, lalu ambil sekaligus hapus;
 - `save_reauth(reauth)` dan `take_reauth(state)`: sama, untuk `OidcReauth`;
+- `cancel_pending_withdrawals(user_id)`: batalkan withdraw user itu yang belum diproses;
 - `mark_cleanup(user_id)`: simpan penanda "data user ini harus dihapus" di database aplikasi;
 - `run_pending_cleanup(user_id)`: bila penandanya ada, hapus data user dan penandanya dalam satu transaksi. Bila tidak ada, tidak melakukan apa-apa.
 
@@ -472,7 +477,8 @@ use std::{net::{IpAddr, SocketAddr}, sync::Arc, time::Duration};
 use argus::{auth::*, errors::error::ArgusErr, schedulers::scheduler::{Supervisor, Worker}};
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, Path, State},
+    extract::{ConnectInfo, Path, Request, State},
+    middleware::{Next, from_fn_with_state},
     http::{HeaderMap, HeaderName, StatusCode, header},
     response::{AppendHeaders, IntoResponse, Response},
     routing::post,
@@ -555,7 +561,7 @@ Fitur yang dipakai: `argus` dengan `auth` dan `scheduler`, `iris` dengan `auth`.
 
 **Bila `INTERNAL_KEY` bocor**, ganti juga, tetapi itu tidak cukup. Pencurinya bisa membuat tautan reset untuk akun yang tidak punya password (akun SSO), dan password yang ia pasang tetap berlaku setelah key diganti. Periksa event `password_reset` yang tidak didahului `password_reset_requested`, lalu kosongkan password dan cabut sesi akun-akun itu. Akun ber-MFA masih tertahan faktor keduanya. Mengganti `INTERNAL_KEY` mematikan semua tautan email yang beredar dan membuat semua perangkat tidak dikenal sampai login berikutnya.
 
-**Merotasi `RATE_LIMIT_KEY`** mengosongkan semua hitungan: jeda login, jatah email, dan ban IP, termasuk yang permanen. Tautan bukti email dan challenge MFA yang sudah dipakai juga bisa dipakai lagi sampai kedaluwarsa. Tidak ada masa transisi, jadi ganti hanya bila key-nya bocor, serentak di semua instance dan aplikasi yang berbagi database. Lakukan di luar masa serangan, lalu pantau `login_throttled`.
+**Merotasi `RATE_LIMIT_KEY`** mengosongkan semua hitungan: jeda login, jatah email, masa tahan withdraw (`security_hold`), dan ban IP, termasuk yang permanen. Tautan bukti email dan challenge MFA yang sudah dipakai juga bisa dipakai lagi sampai kedaluwarsa. Tidak ada masa transisi, jadi ganti hanya bila key-nya bocor, serentak di semua instance dan aplikasi yang berbagi database. Lakukan di luar masa serangan, lalu pantau `login_throttled`.
 
 Untuk database, biarkan `database_ssl_mode` kosong: Iris memakai `verify-full` untuk host jaringan. Jika CA-nya privat, isi `database_ssl_root_cert`.
 
@@ -579,6 +585,17 @@ fn client_ip(app: &App, peer: SocketAddr, headers: &HeaderMap) -> String {
         (Some(proxy), Some(ip)) if peer == proxy.to_canonical() => ip.to_string(),
         _ => peer.to_string(),
     }
+}
+
+/// Untuk semua route yang meminta konfirmasi password: Argon2-nya memakai kapasitas server.
+async fn throttle(
+    State(app): State<App>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    app.auth.throttle_client(&client_ip(&app, peer, request.headers())).await?;
+    Ok(next.run(request).await)
 }
 
 struct ApiError(ArgusErr);
@@ -810,6 +827,8 @@ async fn logout(State(app): State<App>, headers: HeaderMap) -> Result<Response, 
 
 Refresh dan logout tidak memakai `throttle_client`. Token-nya acak dan tidak bisa ditebak, sedangkan satu kantor di balik satu IP bisa melakukan banyak refresh.
 
+Bila respons refresh hilang di jalan (sinyal putus), klien mengulang dengan token yang sudah terpakai. Argus tidak bisa membedakannya dari token curian, jadi sesinya diakhiri. Arahkan user ke halaman login saat refresh menjawab 401.
+
 Di browser, dua tab yang melakukan refresh bersamaan akan mencabut sesinya, karena terlihat seperti token curian. Kunci agar hanya satu yang berjalan, lalu bagikan hasilnya:
 
 ```js
@@ -884,10 +903,27 @@ fn enrolled_response(done: MfaEnrolled) -> Response {
     (session_cookies(&t), Json(body)).into_response()
 }
 
+/// Faktor pertama bisa dipasang siapa pun yang memegang kotak masuk user. Tautannya membatalkannya.
+fn notify_enrolled(user_id: i64, subject: &'static str, done: &MfaEnrolled) {
+    match &done.cancel_token {
+        Some(t) => notify_with_link(user_id, subject, format!("Bukan Anda? Batalkan: https://app.corp.id/mfa/cancel#{t}")),
+        None => notify(user_id, subject),
+    }
+}
+
+/// Tanpa login: sesi pemiliknya sudah dicabut saat faktor itu dipasang. Halaman tautannya harus meminta
+/// satu klik lagi, supaya pemindai email yang membuka tautan tidak membatalkannya.
+async fn cancel_mfa(State(app): State<App>, Json(token): Json<String>) -> Result<&'static str, ApiError> {
+    let user = app.auth.cancel_first_mfa(&token).await?;
+    cancel_pending_withdrawals(user).await?;
+    notify(user, "MFA dibatalkan dan semua perangkat dikeluarkan");
+    Ok("Dibatalkan. Segera ganti password email dan password akun Anda, lalu hubungi kami.")
+}
+
 async fn totp_finish(State(app): State<App>, headers: HeaderMap, Json(b): Json<TotpFinish>) -> Result<Response, ApiError> {
     let user = app.auth.verify_token(bearer(&headers)?)?.sub;
     let done = app.auth.finish_totp_enrollment(bearer(&headers)?, &b.token, &b.code, &b.name).await?;
-    notify(user, "Aplikasi autentikator ditambahkan");
+    notify_enrolled(user, "Aplikasi autentikator ditambahkan", &done);
     Ok(enrolled_response(done))
 }
 
@@ -901,7 +937,7 @@ struct PasskeyFinish { token: String, credential: serde_json::Value, name: Strin
 async fn passkey_finish(State(app): State<App>, headers: HeaderMap, Json(b): Json<PasskeyFinish>) -> Result<Response, ApiError> {
     let user = app.auth.verify_token(bearer(&headers)?)?.sub;
     let done = app.auth.finish_passkey_enrollment(bearer(&headers)?, &b.token, &b.credential, &b.name).await?;
-    notify(user, "Passkey ditambahkan");
+    notify_enrolled(user, "Passkey ditambahkan", &done);
     Ok(enrolled_response(done))
 }
 
@@ -950,6 +986,10 @@ async fn withdraw(State(app): State<App>, headers: HeaderMap, Json(b): Json<With
         .auth
         .confirm_action(bearer(&headers)?, &b.confirm.reauth, b.confirm.mfa.as_ref())
         .await?; // Err apa pun = perintah TIDAK dijalankan
+    if app.auth.security_hold(claims.sub).await? {
+        // Tampilkan "withdraw ditahan sampai 24 jam setelah perubahan keamanan akun".
+        return Ok(StatusCode::LOCKED);
+    }
     run_withdraw(claims.sub, &b.amount, &b.destination).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -991,6 +1031,8 @@ async fn change_email(State(app): State<App>, headers: HeaderMap, Json(b): Json<
 }
 ```
 
+- **Jangan lewatkan `security_hold`.** Orang yang memegang laptop dengan email terbuka bisa mereset password, atau mendaftarkan TOTP miliknya di akun Google, lalu lolos `confirm_action`. Masa tahan memberi pemilik waktu membaca pemberitahuan dan membatalkannya. Lamanya diatur lewat `limits.security_hold` (1 jam sampai 7 hari, default 24 jam). Periksa juga sebelum rekening tujuan diganti.
+- Pencuri itu juga bisa menghapus pemberitahuannya. Kirim lewat jalur kedua (push atau SMS) bila Anda punya, dan sediakan cara menghubungi admin.
 - Jangan menyimpan hasil konfirmasi untuk perintah berikutnya.
 - User tanpa MFA yang kehilangan akses ke email lamanya tidak bisa mengganti email sendiri. Admin harus memastikan identitasnya dulu.
 - 403 dari `confirm_action` untuk akun SSO berarti ia mengirim password, atau IdP-nya tidak membuktikan login baru dan ia belum memakai MFA. Tampilkan alur di langkah 7, dan arahkan mendaftarkan MFA.
@@ -1154,7 +1196,7 @@ async fn unban(
 
 ### Langkah 9: Pemberitahuan ke user
 
-Email ini adalah satu-satunya tanda bagi pemilik sah bila akunnya sedang diambil alih. Kirim setelah `reset_password`, `change_password`, `finish_totp_enrollment`, `finish_passkey_enrollment`, `regenerate_recovery_codes`, `remove_mfa_factor`, dan `confirm_email_change`. Contoh di langkah 3, 5, dan 6 memanggil `notify`. Untuk ganti email, kirim ke alamat **lama**.
+Email ini adalah satu-satunya tanda bagi pemilik sah bila akunnya sedang diambil alih. Kirim setelah `reset_password`, `change_password`, `finish_totp_enrollment`, `finish_passkey_enrollment`, `regenerate_recovery_codes`, `remove_mfa_factor`, dan `confirm_email_change`. Contoh di langkah 3, 5, dan 6 memanggil `notify`. Untuk ganti email, kirim ke alamat **lama**. Untuk faktor MFA pertama, sertakan tautan pembatalan dari `cancel_token` (langkah 5).
 
 `on_alert` di langkah 1 memberi tahu user bila seseorang memasukkan password yang benar dari perangkat tak dikenal lalu gagal di MFA. Paling banyak sekali sehari per user.
 
@@ -1210,7 +1252,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     supervisor.activate_worker(PurgeExpired(iris.clone()))?;
     tokio::spawn(supervisor.start());
 
+    let confirmed = Router::new()
+        .route("/auth/password", post(change_password))
+        .route("/auth/email", post(change_email))
+        .route("/mfa/cancel", post(cancel_mfa))
+        .route("/mfa/email-proof", post(email_proof))
+        .route("/mfa/totp/begin", post(totp_begin))
+        .route("/mfa/totp/finish", post(totp_finish))
+        .route("/mfa/passkey/begin", post(passkey_begin))
+        .route("/mfa/passkey/finish", post(passkey_finish))
+        .route("/mfa/recovery-codes", post(recovery_codes))
+        .route("/withdraw", post(withdraw))
+        .route("/admin/users/{id}/offboard", post(offboard))
+        .route("/admin/users/{id}/reset-mfa", post(reset_mfa))
+        .route("/admin/unban/{ip}", post(unban))
+        .route_layer(from_fn_with_state(app.clone(), throttle));
     let router = Router::new()
+        .merge(confirmed)
         .route("/auth/register", post(register))
         .route("/auth/verify", post(verify_email))
         .route("/auth/verify/resend", post(resend_verification))
@@ -1224,20 +1282,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/auth/sso/reauth/finish", post(sso_reauth_finish))
         .route("/auth/refresh", post(refresh))
         .route("/auth/logout", post(logout))
-        .route("/auth/password", post(change_password))
-        .route("/auth/email", post(change_email))
         .route("/auth/email/confirm", post(confirm_email_change))
         .route("/mfa/challenge", post(mfa_challenge))
-        .route("/mfa/email-proof", post(email_proof))
-        .route("/mfa/totp/begin", post(totp_begin))
-        .route("/mfa/totp/finish", post(totp_finish))
-        .route("/mfa/passkey/begin", post(passkey_begin))
-        .route("/mfa/passkey/finish", post(passkey_finish))
-        .route("/mfa/recovery-codes", post(recovery_codes))
-        .route("/withdraw", post(withdraw))
-        .route("/admin/users/{id}/offboard", post(offboard))
-        .route("/admin/users/{id}/reset-mfa", post(reset_mfa))
-        .route("/admin/unban/{ip}", post(unban))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
     // tanpa `into_make_service_with_connect_info`, IP klien tidak tersedia
@@ -1254,6 +1300,8 @@ Semua kejadian keamanan ditulis di target `argus::security` dengan id user, tanp
 |---|---|
 | `refresh_token_reused` | Refresh token kemungkinan dicuri; sesinya sudah dicabut |
 | `login_throttled`, `mfa_throttled` | Password atau kode MFA suatu akun sedang ditebak. `mfa_throttled` berarti password-nya sudah diketahui. `scope` bernilai `reauth` atau `mfa-confirm` berarti penebaknya memegang sesi yang hidup, dan `login-device` berarti perangkat yang pernah login |
+| `password_ops_limited` | Satu akun atau perangkat memakai operasi password lebih dari 30 kali dalam 15 menit, walau password-nya benar |
+| `mfa_enrollment_cancelled` | Pemilik menekan "bukan saya" setelah faktor MFA pertama dipasang. Anggap akunnya sempat dibobol |
 | `mfa_guessing` | Setiap 10 kode TOTP salah, juga bila penebaknya pelan dan tidak pernah kena `mfa_throttled`. Password akun itu sudah diketahui orang lain |
 | `mfa_failed` | Password benar tetapi MFA salah. Satu kali biasanya salah ketik; alert bila berulang di satu `user_id` atau muncul di banyak akun |
 | `public_logins_limited` | Batas global tercapai: serangan dari banyak IP, atau batasnya terlalu kecil untuk trafik Anda |

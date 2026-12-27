@@ -347,6 +347,11 @@ pub struct MfaEnrolled {
     /// Tidak ikut diserialisasi agar refresh token tidak terbawa ke body JSON.
     #[serde(skip)]
     pub session: Option<TokenPair>,
+    /// Terisi hanya untuk faktor pertama, untuk tautan "bukan saya" di email pemberitahuannya: lihat
+    /// `ArgusAuth::cancel_first_mfa`. Berlaku selama `RateLimits::security_hold`. Jangan pernah
+    /// dikembalikan di respons HTTP, karena itu tidak ikut diserialisasi.
+    #[serde(skip)]
+    pub cancel_token: Option<String>,
 }
 
 /// Hasil `regenerate_recovery_codes`.
@@ -910,6 +915,14 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         }
         // Dicek lagi: beberapa pendaftaran bisa dimulai sebelum satu pun selesai.
         check_factor_count(&records)?;
+        // Pemegang kotak masuk bisa memasang faktor ini tanpa tahu password: withdraw ditahan dulu.
+        let cancel_token = if first {
+            self.start_hold(user.id).await?;
+            let factor = Some(sha256_hex(&id));
+            Some(self.jwt.sign_email_token(EmailTokenPurpose::CancelMfa, user.id, &user.email, factor, None, false, self.rate_limits.security_hold)?)
+        } else {
+            None
+        };
         let record = MfaRecord { id: id.clone(), user_id: user.id, kind, name: name.to_owned(), data, created_at: Timestamp::now() };
         // Berhenti di tengah = MFA aktif tanpa kode pemulihan, dan sesi lama tetap hidup.
         let recovery_codes = uninterrupted({
@@ -937,7 +950,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             None
         };
         tracing::info!(target: "argus::security", event = "mfa_enrolled", user_id = user.id, kind = kind.as_str());
-        Ok(MfaEnrolled { factor_id: id, recovery_codes, session })
+        Ok(MfaEnrolled { factor_id: id, recovery_codes, session, cancel_token })
     }
 
     /// Ganti semua kode pemulihan; kode lama langsung mati. 400 bila user tidak memakai MFA.
@@ -1074,6 +1087,26 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         self.clear_mfa_limit(user_id).await?;
         security_event("mfa_reset", Some(user_id));
         Ok(())
+    }
+
+    /// Pemilik akun membuka tautan "bukan saya" dari email pemberitahuan faktor pertama. Semua faktor
+    /// dihapus, semua sesi dicabut, dan `security_hold` dimulai lagi. Mengembalikan id user: arahkan ia
+    /// mengganti password dan mengamankan emailnya, dan batalkan withdraw yang masih antre.
+    ///
+    /// Tidak melemahkan MFA: faktor itu sendiri dipasang dengan bukti dari kotak masuk yang sama, dan
+    /// tautannya mati bersama masa tahannya. 401 bila tidak valid, kedaluwarsa, faktornya sudah tidak ada,
+    /// atau email akun sudah berganti.
+    pub async fn cancel_first_mfa(&self, token: &str) -> Result<i64, ArgusErr> {
+        let t = self.jwt.verify_email_token(EmailTokenPurpose::CancelMfa, token)?;
+        let user = self.users.find_by_id(t.sub).await?.filter(|u| u.is_active && u.email == t.email).ok_or(ArgusErr::UNAUTHENTICATED)?;
+        let records = self.mfa()?.store.list(user.id).await?;
+        if !records.iter().any(|r| Some(sha256_hex(&r.id)) == t.pwf) {
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
+        self.start_hold(user.id).await?;
+        self.reset_mfa(user.id).await?;
+        security_event("mfa_enrollment_cancelled", Some(user.id));
+        Ok(user.id)
     }
 
     /// Matikan akses orang yang keluar: akun dinonaktifkan, password dihapus, semua sesi dicabut,
