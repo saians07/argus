@@ -221,8 +221,8 @@ impl TokenStore for Tokens {
         }
         Ok(())
     }
-    async fn is_family_active(&self, f: &str) -> Result<bool, ArgusErr> {
-        let known = self.rows.lock().unwrap().values().any(|t| t.family_id == f && t.family_expires_at > Timestamp::now());
+    async fn is_family_active(&self, f: &str, u: i64) -> Result<bool, ArgusErr> {
+        let known = self.rows.lock().unwrap().values().any(|t| t.family_id == f && t.user_id == u && t.family_expires_at > Timestamp::now());
         Ok(known && !self.tombstones.lock().unwrap().contains(f))
     }
     async fn is_family_revoked(&self, f: &str) -> Result<bool, ArgusErr> {
@@ -391,7 +391,7 @@ async fn a1_pre_hijack_squatter_is_evicted_by_the_real_owner() {
 async fn a2_unverified_idp_email_cannot_take_over_account() {
     let (c, _) = idp(claims("attacker", "admin@corp.id", false), "N").await;
     let (a, _, _) = mk(Some(c)).await;
-    a.register("admin@corp.id", "strong-admin-pw-1", "Admin").await.unwrap();
+    a.register("admin@corp.id", "strong-owner-pw-1", "Admin").await.unwrap();
     assert_eq!(code(a.oidc_callback("code", "S", &session()).await), 403);
 }
 

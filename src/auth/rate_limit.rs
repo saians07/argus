@@ -5,6 +5,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use aws_lc_rs::hmac;
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+use super::{authenticator::{limit_key, sha256_hex}, jwt::PASSWORD_RESET_TTL};
 use crate::errors::error::ArgusErr;
 
 /// Penghitung jendela tetap. Implementasi bawaan: [`MemoryRateLimiter`] (satu proses) dan
@@ -57,6 +61,7 @@ impl Default for ClientBan {
     }
 }
 
+const SECOND: Duration = Duration::from_secs(1);
 const MINUTE: Duration = Duration::from_secs(60);
 pub(super) const YEAR: Duration = Duration::from_secs(365 * 86400);
 const DAY: Duration = Duration::from_secs(86400);
@@ -79,10 +84,16 @@ pub struct RateLimits {
     pub email: Limit,
     /// Batas harian email ke satu alamat. Default 5 per hari.
     pub email_daily: Limit,
+    /// Email reset password dan bukti pemilik, terpisah dari `email` dan `email_daily`: kalau
+    /// digabung, orang lain bisa menghabiskannya lewat registrasi dan mengunci pemilik akun.
+    /// Default 3 per 30 menit. Jendelanya tidak boleh lebih lama dari masa berlaku tokennya (30
+    /// menit), supaya selama batas tercapai selalu ada email yang masih bisa dipakai.
+    pub email_recovery: Limit,
     /// Untuk `ArgusAuth::throttle_client` (per IP). Default 100 per 15 menit.
     pub client: Limit,
     /// `None` = klien hanya dibatasi, tidak pernah di-ban.
     pub client_ban: Option<ClientBan>,
+    key: Option<hmac::Key>,
 }
 
 impl RateLimits {
@@ -94,12 +105,85 @@ impl RateLimits {
             login_total: Limit::new(100, YEAR),
             email: Limit::new(1, MINUTE),
             email_daily: Limit::new(5, DAY),
+            email_recovery: Limit::new(3, PASSWORD_RESET_TTL),
             client: Limit::new(100, MINUTE.saturating_mul(15)),
             client_ban: Some(ClientBan::default()),
+            key: None,
         }
     }
 
-    /// Hitungan di memori proses: hilang saat restart dan tidak dibagi antar instance.
+    /// Samarkan email dan IP di limiter dan log dengan HMAC. Tanpa ini dipakai SHA-256 biasa: siapa
+    /// pun yang memegang isi tabel limiter atau log bisa mencocokkan daftar email dan IP.
+    ///
+    /// `key` adalah 32 byte acak dalam base64. Harus sama di semua instance dan aplikasi yang berbagi
+    /// limiter: bila berbeda, setiap aplikasi menghitung sendiri dan jatah tebakan berlipat.
+    /// Menggantinya mengosongkan semua hitungan, termasuk ban.
+    pub fn with_key(mut self, key: &str) -> Result<Self, ArgusErr> {
+        let bytes = STANDARD
+            .decode(key.trim())
+            .ok()
+            .filter(|b| b.len() == 32)
+            .ok_or_else(|| ArgusErr::operation_ori("Rate limit key must be 32 random bytes in base64"))?;
+        self.key = Some(hmac::Key::new(hmac::HMAC_SHA256, &bytes));
+        Ok(self)
+    }
+
+    fn mask(&self, value: &str) -> String {
+        match &self.key {
+            Some(k) => hmac::sign(k, value.as_bytes()).as_ref().iter().map(|b| format!("{b:02x}")).collect(),
+            None => value.to_owned(),
+        }
+    }
+
+    pub(super) fn key(&self, scope: &str, subject: &str) -> String {
+        limit_key(scope, &self.mask(&subject.to_lowercase()))
+    }
+
+    /// Penanda pendek untuk log: cukup untuk mengelompokkan serangan tanpa mencatat email atau IP.
+    pub(super) fn pseudonym(&self, subject: &str) -> String {
+        sha256_hex(&self.mask(&subject.to_lowercase()))[..16].to_owned()
+    }
+
+    /// Jendela nol membuat setiap hitungan kembali ke 1 (tanpa batas), dan `max` nol menolak semua.
+    pub(super) fn validate(&self) -> Result<(), ArgusErr> {
+        let limits = [
+            ("login", self.login),
+            ("login_daily", self.login_daily),
+            ("login_total", self.login_total),
+            ("email", self.email),
+            ("email_daily", self.email_daily),
+            ("email_recovery", self.email_recovery),
+            ("client", self.client),
+        ];
+        for (name, l) in limits {
+            if l.max == 0 || l.window < SECOND {
+                return Err(ArgusErr::operation_ori(format!("RateLimits.{name} needs max > 0 and window >= 1 second")));
+            }
+        }
+        // Batas panjang hanya berarti bila jendelanya memang lebih panjang.
+        if self.login.window > self.login_daily.window
+            || self.login_daily.window > self.login_total.window
+            || self.email.window > self.email_daily.window
+        {
+            return Err(ArgusErr::operation_ori(
+                "RateLimits windows must satisfy login <= login_daily <= login_total and email <= email_daily",
+            ));
+        }
+        if self.email_recovery.window > PASSWORD_RESET_TTL {
+            return Err(ArgusErr::operation_ori("RateLimits.email_recovery window must be <= 30 minutes, the token lifetime"));
+        }
+        if let Some(ban) = &self.client_ban
+            && (ban.after <= self.client.max || ban.durations.is_empty() || ban.durations.iter().any(|d| *d < SECOND))
+        {
+            return Err(ArgusErr::operation_ori(
+                "client_ban.after must exceed client.max, and durations must not be empty or below 1 second",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Hitungan di memori proses, untuk pengembangan dan tes: hilang saat restart (termasuk ban dan
+    /// token MFA terpakai), tidak dibagi antar instance, dan banjir key bisa mengusir hitungan lama.
     pub fn in_memory() -> Self {
         Self::new(Arc::new(MemoryRateLimiter::default()))
     }
@@ -142,19 +226,26 @@ pub struct MemoryRateLimiter {
 }
 
 impl MemoryRateLimiter {
+    /// Buang sepersepuluh isi sekaligus: pemindaian O(n) hanya terjadi sekali per ribuan key baru,
+    /// bukan di setiap request selama map penuh.
     fn make_room(m: &mut HashMap<String, (Instant, u32)>, now: Instant, max: usize) {
         if m.len() < max {
             return;
         }
         m.retain(|_, (ends, _)| *ends > now);
-        // Masih penuh: buang hitungan terkecil dulu, supaya akun yang sedang diserang tetap terjaga.
-        // Ban dan token MFA terpakai dibuang paling akhir, supaya tidak bisa dihapus dengan
-        // membanjiri key acak.
+        let keep = max - (max / 10).max(1);
+        if m.len() <= keep {
+            return;
+        }
+        // Hitungan terkecil dibuang dulu, supaya akun yang sedang diserang tetap terjaga. Ban dan
+        // token MFA terpakai paling akhir, supaya tidak bisa dihapus dengan membanjiri key acak.
         let sticky = |k: &str| k.starts_with(BAN_SCOPE) || k.starts_with(MFA_USED_SCOPE);
-        let weight = |k: &str, n: u32| if sticky(k) { u32::MAX } else { n };
-        while m.len() >= max {
-            let min = m.iter().map(|(k, (_, n))| weight(k, *n)).min().unwrap_or(0);
-            m.retain(|k, (_, n)| weight(k, *n) > min);
+        let mut order: Vec<(bool, u32, Instant, String)> =
+            m.iter().map(|(k, (ends, n))| (sticky(k), *n, *ends, k.clone())).collect();
+        let excess = m.len() - keep;
+        order.select_nth_unstable(excess - 1);
+        for (.., k) in &order[..excess] {
+            m.remove(k);
         }
     }
 }

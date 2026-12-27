@@ -6,6 +6,9 @@ use sha1::{Digest, Sha1};
 use super::oidc::require_https_or_loopback;
 use crate::errors::error::ArgusErr;
 
+/// Jawaban aslinya di bawah 100 KB, termasuk padding.
+const MAX_BODY: usize = 1024 * 1024;
+
 /// Pengecekan password terhadap data kebocoran. Dipanggil tiap kali password baru ditetapkan.
 #[async_trait::async_trait]
 pub trait BreachedPasswordChecker: Send + Sync {
@@ -51,7 +54,7 @@ impl HibpChecker {
     /// `None` bila layanannya gagal atau jawabannya bukan daftar hash. Redirect, halaman login
     /// proxy, dan jawaban kosong tidak boleh terbaca sebagai "tidak bocor".
     async fn count(&self, prefix: &str, suffix: &str) -> Option<u64> {
-        let response = self
+        let mut response = self
             .http
             .get(format!("{}/range/{prefix}", self.base_url))
             .header("Add-Padding", "true") // samarkan jumlah hasil dari pengamat jaringan
@@ -61,7 +64,14 @@ impl HibpChecker {
         if response.status() != reqwest::StatusCode::OK {
             return None;
         }
-        let body = response.text().await.ok()?;
+        let mut raw = Vec::new();
+        while let Some(chunk) = response.chunk().await.ok()? {
+            if raw.len() + chunk.len() > MAX_BODY {
+                return None;
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8(raw).ok()?;
         let (mut rows, mut found) = (0, 0);
         for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let (hash, count) = line.split_once(':')?;
@@ -71,7 +81,7 @@ impl HibpChecker {
             let count: u64 = count.trim().parse().ok()?;
             rows += 1;
             if hash.eq_ignore_ascii_case(suffix) {
-                found = count;
+                found = found.max(count); // baris padding `:0` tidak boleh menimpa yang asli
             }
         }
         (rows > 0).then_some(found)
@@ -132,6 +142,15 @@ mod tests {
         let req = req.await.unwrap();
         assert!(req.starts_with("GET /range/5BAA6 "), "{req}");
         assert!(!req.contains("password") && !req.contains(SUFFIX));
+    }
+
+    #[tokio::test]
+    async fn hostile_mirror_cannot_hide_a_breach_or_exhaust_memory() {
+        let (url, _) = serve("200 OK", format!("{SUFFIX}:42\r\n{SUFFIX}:0\r\n")).await;
+        assert!(HibpChecker::with_base_url(&url).unwrap().is_breached("password").await.unwrap());
+        // terlalu besar = layanan dianggap gagal, bukan "bocor"
+        let (url, _) = serve("200 OK", format!("{SUFFIX}:42\r\n{}", " ".repeat(MAX_BODY))).await;
+        assert!(HibpChecker::with_base_url(&url).unwrap().count("5BAA6", SUFFIX).await.is_none());
     }
 
     #[tokio::test]

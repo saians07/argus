@@ -18,7 +18,7 @@ use webauthn_rs::prelude::{
 };
 
 use super::{
-    authenticator::{ArgusAuth, credential_fingerprint, limit_key, random_string, security_event, sha256_hex, uninterrupted},
+    authenticator::{ArgusAuth, credential_fingerprint, random_string, security_event, sha256_hex, uninterrupted},
     models::{AuthUser, Claims, TokenPair},
     rate_limit::{MFA_USED_SCOPE, YEAR},
     repository::UserRepository,
@@ -101,6 +101,8 @@ pub struct MfaConfig {
     store: Arc<dyn MfaStore>,
     issuer: String,
     key: RandomizedNonceKey,
+    /// Key lama, hanya untuk membaca.
+    previous_keys: Vec<RandomizedNonceKey>,
     /// Diturunkan dari `encryption_key`, khusus untuk user handle passkey.
     handle_key: hmac::Key,
     webauthn: Option<Webauthn>,
@@ -113,19 +115,21 @@ impl MfaConfig {
     /// mengenkripsi secret TOTP di database dan token challenge. Simpan di secret manager, sama
     /// untuk semua instance. Bila hilang, semua TOTP harus didaftarkan ulang.
     pub fn new(store: Arc<dyn MfaStore>, issuer: &str, encryption_key: &str) -> Result<Self, ArgusErr> {
-        let bytes = STANDARD
-            .decode(encryption_key.trim())
-            .ok()
-            .filter(|b| b.len() == 32)
-            .ok_or_else(|| ArgusErr::operation_ori("MFA encryption_key must be 32 random bytes in base64"))?;
+        let (key, bytes) = load_key(encryption_key)?;
         if issuer.trim().is_empty() || issuer.contains(':') || issuer.chars().any(char::is_control) {
             return Err(ArgusErr::operation_ori("MFA issuer must not be empty or contain ':'"));
         }
-        let key = RandomizedNonceKey::new(&AES_256_GCM, &bytes)
-            .map_err(|e| ArgusErr::operation("Failed to load MFA encryption_key", e))?;
         let master = hmac::Key::new(hmac::HMAC_SHA256, &bytes);
         let handle_key = hmac::Key::new(hmac::HMAC_SHA256, hmac::sign(&master, b"argus-passkey-user-handle").as_ref());
-        Ok(Self { store, issuer: issuer.trim().to_owned(), key, handle_key, webauthn: None })
+        Ok(Self { store, issuer: issuer.trim().to_owned(), key, previous_keys: Vec::new(), handle_key, webauthn: None })
+    }
+
+    /// Key lama selama masa rotasi `encryption_key`. Secret TOTP dienkripsi ulang dengan key baru
+    /// saat user berhasil memakainya. Setelah key lama dilepas, TOTP yang belum pernah dipakai sejak
+    /// rotasi harus didaftarkan ulang. Key yang BOCOR segera dilepas, lalu `reset_mfa` user-nya.
+    pub fn with_previous_key(mut self, encryption_key: &str) -> Result<Self, ArgusErr> {
+        self.previous_keys.push(load_key(encryption_key)?.0);
+        Ok(self)
     }
 
     /// Aktifkan passkey. `rp_id` adalah domain tempat passkey berlaku (mis. `corp.id`, berlaku juga
@@ -165,10 +169,13 @@ impl MfaConfig {
     }
 
     fn decrypt(&self, aad: &str, sealed: &str) -> Option<Vec<u8>> {
-        let mut raw = URL_SAFE_NO_PAD.decode(sealed).ok()?;
-        let (nonce, body) = raw.split_at_mut_checked(NONCE_LEN)?;
-        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
-        self.key.open_in_place(nonce, Aad::from(aad.as_bytes()), body).ok().map(|p| p.to_vec())
+        let raw = URL_SAFE_NO_PAD.decode(sealed).ok()?;
+        std::iter::once(&self.key).chain(&self.previous_keys).find_map(|key| {
+            let mut raw = raw.clone(); // open_in_place merusak isinya bila gagal
+            let (nonce, body) = raw.split_at_mut_checked(NONCE_LEN)?;
+            let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+            key.open_in_place(nonce, Aad::from(aad.as_bytes()), body).ok().map(|p| p.to_vec())
+        })
     }
 
     /// Token buram: terenkripsi, terikat ke satu kegunaan, dan kedaluwarsa. State passkey memuat
@@ -204,6 +211,17 @@ impl MfaConfig {
     }
 }
 
+fn load_key(encryption_key: &str) -> Result<(RandomizedNonceKey, Vec<u8>), ArgusErr> {
+    let bytes = STANDARD
+        .decode(encryption_key.trim())
+        .ok()
+        .filter(|b| b.len() == 32)
+        .ok_or_else(|| ArgusErr::operation_ori("MFA encryption_key must be 32 random bytes in base64"))?;
+    let key = RandomizedNonceKey::new(&AES_256_GCM, &bytes)
+        .map_err(|e| ArgusErr::operation("Failed to load MFA encryption_key", e))?;
+    Ok((key, bytes))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Sealed<T> {
     jti: String,
@@ -223,6 +241,8 @@ struct ChallengeBody {
 #[derive(Serialize, Deserialize)]
 struct EnrollBody<T> {
     pwf: String,
+    /// Sesi yang memulai pendaftaran: token curian tidak bisa diselesaikan dari sesi lain.
+    sid: String,
     /// Pendaftaran ini dimulai dengan bukti MFA. Tanpa bukti, ia hanya sah selama belum ada faktor.
     with_mfa: bool,
     state: T,
@@ -281,6 +301,9 @@ pub enum MfaResponse {
     /// Hasil `navigator.credentials.get()` dalam bentuk JSON.
     Passkey { credential: serde_json::Value },
     RecoveryCode { code: String },
+    /// `MfaProof::token` berasal dari `request_email_proof`. Hanya untuk user TANPA MFA, saat
+    /// mendaftarkan faktor pertama atau mengganti email. Tidak pernah menggantikan faktor MFA.
+    Email,
 }
 
 /// Data untuk mendaftarkan authenticator. Tampilkan sekali; belum aktif sebelum `finish_totp_enrollment`.
@@ -310,6 +333,23 @@ pub struct MfaEnrolled {
     /// Tidak ikut diserialisasi agar refresh token tidak terbawa ke body JSON.
     #[serde(skip)]
     pub session: Option<TokenPair>,
+}
+
+/// Hasil `regenerate_recovery_codes`.
+#[derive(Serialize)]
+pub struct RecoveryCodesRenewed {
+    /// Tampilkan SEKALI: Argus hanya menyimpan hash-nya.
+    pub recovery_codes: Vec<String>,
+    /// Semua sesi lama dicabut; pasang yang ini seperti hasil login. Tidak ikut diserialisasi.
+    #[serde(skip)]
+    pub session: TokenPair,
+}
+
+struct Enrolling {
+    user: AuthUser,
+    sid: String,
+    records: Vec<MfaRecord>,
+    with_mfa: bool,
 }
 
 /// Hasil `confirm`. `with_mfa` = user memakai MFA dan sudah membuktikannya.
@@ -456,6 +496,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
                 Some(state) => check_passkey(m, &records, credential, state).await?,
                 None => false,
             },
+            MfaResponse::Email => false,
         };
         if !ok || !self.consume_token(&jti).await? {
             security_event("mfa_failed", Some(user.id));
@@ -470,31 +511,36 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
     /// `hit` atomik, jadi hanya pemakai pertama yang mendapat 1. Limiter dibagi antar instance,
     /// sehingga token tidak perlu tabel sendiri.
     async fn consume_token(&self, jti: &str) -> Result<bool, ArgusErr> {
-        let key = limit_key(MFA_USED_SCOPE, jti);
+        let key = self.rate_limits.key(MFA_USED_SCOPE, jti);
         Ok(self.rate_limits.limiter.hit(&key, CHALLENGE_TTL * 2).await? == 1)
     }
 
     async fn check_mfa_limit(&self, user_id: i64, scope: &str) -> Result<(), ArgusErr> {
         let (l, id) = (&self.rate_limits, user_id.to_string());
-        if l.allows(l.login, &limit_key(scope, &id)).await?
-            && l.allows(l.login_total, &limit_key(&format!("{scope}-total"), &id)).await?
-        {
+        let hits = l.limiter.hit(&l.key(scope, &id), l.login.window).await?;
+        if hits <= l.login.max && l.allows(l.login_total, &l.key(&format!("{scope}-total"), &id)).await? {
             return Ok(());
         }
-        tracing::warn!(target: "argus::security", event = "mfa_throttled", scope, user_id);
+        if hits <= l.login.max.saturating_add(1) {
+            tracing::warn!(target: "argus::security", event = "mfa_throttled", scope, user_id);
+        }
         Err(ArgusErr::TOOMANYREQUESTS)
     }
 
     async fn clear_mfa_limit(&self, user_id: i64) -> Result<(), ArgusErr> {
         self.clear_mfa_counters(user_id).await?;
-        self.rate_limits.limiter.clear(&limit_key("mfa-unlock", &user_id.to_string())).await
+        self.rate_limits.limiter.clear(&self.rate_limits.key("mfa-unlock", &user_id.to_string())).await
+    }
+
+    async fn clear_mfa_scope(&self, user_id: i64, scope: &str) -> Result<(), ArgusErr> {
+        let (l, id) = (&self.rate_limits, user_id.to_string());
+        l.limiter.clear(&l.key(scope, &id)).await?;
+        l.limiter.clear(&l.key(&format!("{scope}-total"), &id)).await
     }
 
     async fn clear_mfa_counters(&self, user_id: i64) -> Result<(), ArgusErr> {
-        let id = user_id.to_string();
         for scope in MFA_LIMITS {
-            self.rate_limits.limiter.clear(&limit_key(scope, &id)).await?;
-            self.rate_limits.limiter.clear(&limit_key(&format!("{scope}-total"), &id)).await?;
+            self.clear_mfa_scope(user_id, scope).await?;
         }
         Ok(())
     }
@@ -505,10 +551,10 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         let (l, id) = (&self.rate_limits, user_id.to_string());
         let mut locked = false;
         for scope in MFA_LIMITS {
-            locked |= l.limiter.count(&limit_key(scope, &id)).await? >= l.login.max
-                || l.limiter.count(&limit_key(&format!("{scope}-total"), &id)).await? >= l.login_total.max;
+            locked |= l.limiter.count(&l.key(scope, &id)).await? >= l.login.max
+                || l.limiter.count(&l.key(&format!("{scope}-total"), &id)).await? >= l.login_total.max;
         }
-        if locked && l.limiter.hit(&limit_key("mfa-unlock", &id), YEAR).await? <= MAX_RESET_UNLOCKS {
+        if locked && l.limiter.hit(&l.key("mfa-unlock", &id), YEAR).await? <= MAX_RESET_UNLOCKS {
             self.clear_mfa_counters(user_id).await?;
             security_event("mfa_unlocked_by_reset", Some(user_id));
         }
@@ -559,32 +605,50 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             self.check_factor(&user, opened, &proof.response, MFA_LIMITS[1]).await?;
             with_mfa = true;
         }
+        // Argon2 di atas bisa mengantre sampai 10 detik. Pencabutan sesi yang commit selama itu harus
+        // menang, supaya "keluarkan semua perangkat" menghentikan juga request yang sudah antre.
+        self.require_live_session(&claims).await?;
         Ok(Confirmed { claims, user, with_mfa })
     }
 
-    /// Mulai mendaftarkan aplikasi authenticator. Password wajib; bukti MFA wajib bila user sudah
-    /// punya faktor lain. 403 bila email belum terverifikasi: tanpa syarat itu pendaftar palsu
+    pub(super) async fn has_mfa(&self, user_id: i64) -> Result<bool, ArgusErr> {
+        match &self.mfa {
+            Some(m) => Ok(has_factor(&m.store.list(user_id).await?)),
+            None => Ok(false),
+        }
+    }
+
+    /// Hanya saran untuk halaman, jadi kegagalan storage tidak menggagalkan pemanggilnya.
+    pub(super) async fn can_enroll_first_factor(&self, user_id: i64) -> bool {
+        self.mfa.is_some() && matches!(self.has_mfa(user_id).await, Ok(false))
+    }
+
+    /// Mulai mendaftarkan aplikasi authenticator. Password wajib, ditambah `proof`: untuk faktor
+    /// pertama bukti dari email (`request_email_proof`), selanjutnya bukti MFA (`mfa_challenge`).
+    /// Tanpa bukti email, pencuri password bisa memasang MFA miliknya dan mengunci pemilik akun.
+    /// 401 bila buktinya tidak ada atau salah. 403 bila email belum terverifikasi: tanpa syarat itu pendaftar palsu
     /// bisa memasang MFA-nya sendiri dan mengunci pemilik email.
     pub async fn begin_totp_enrollment(
         &self,
         access_token: &str,
         password: &str,
-        mfa: Option<&MfaProof>,
+        proof: Option<&MfaProof>,
     ) -> Result<TotpEnrollment, ArgusErr> {
         let m = self.mfa()?;
-        let (user, _, with_mfa) = self.authorize_enrollment(access_token, password, mfa).await?;
+        let Enrolling { user, sid, with_mfa, .. } = self.authorize_enrollment(access_token, password, proof).await?;
         let secret: [u8; 20] = rand::rng().random();
         let totp = m.totp(secret.to_vec(), &user.email)?;
         let state = STANDARD.encode(secret);
         Ok(TotpEnrollment {
-            token: m.seal(&self.purpose(&format!("enroll-totp\n{}", user.id)), EnrollBody { pwf: sha256_hex(&user.password_hash), with_mfa, state })?,
+            token: m.seal(&self.purpose(&format!("enroll-totp\n{}", user.id)), EnrollBody { pwf: sha256_hex(&user.password_hash), sid, with_mfa, state })?,
             secret: totp.secret().to_base32(),
             otpauth_url: totp.to_url().map_err(|e| ArgusErr::operation("Failed to build otpauth URL", e))?,
         })
     }
 
     /// Aktifkan TOTP setelah user memasukkan kode dari authenticator-nya. 400 bila kodenya salah
-    /// (boleh diulang), 401 bila token kedaluwarsa. Beri tahu user lewat email.
+    /// (boleh diulang), 401 bila token kedaluwarsa atau dari sesi lain, 429 bila terlalu banyak kode
+    /// salah. Beri tahu user lewat email.
     /// Untuk faktor pertama semua sesi lama dicabut: pasang `MfaEnrolled::session`.
     pub async fn finish_totp_enrollment(
         &self,
@@ -597,10 +661,17 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         let (claims, user) = self.strict(access_token).await?;
         let opened: Sealed<EnrollBody<String>> = m.open(&self.purpose(&format!("enroll-totp\n{}", user.id)), token)?;
         let secret = STANDARD.decode(&opened.body.state).map_err(|_| ArgusErr::UNAUTHENTICATED)?;
+        // Tanpa batas, pemegang token pendaftaran curian bisa menebak 6 digit selama tokennya hidup.
+        if opened.body.sid != claims.sid {
+            return Err(ArgusErr::UNAUTHENTICATED);
+        }
+        self.check_mfa_limit(user.id, MFA_LIMITS[1]).await?;
         let last_step = m.totp(secret.clone(), &user.email)?.check_current(code.trim()).ok_or(ArgusErr::BADREQUEST)?;
         let data = TotpData { secret: m.encrypt(&totp_aad(user.id), &secret)?, last_step };
         let id = format!("totp_{}", random_string(24));
-        self.save_factor(&claims, &user, &opened, MfaKind::Totp, id, name, json_string(&data)?).await
+        let done = self.save_factor(&claims, &user, &opened, MfaKind::Totp, id, name, json_string(&data)?).await?;
+        self.clear_mfa_scope(user.id, MFA_LIMITS[1]).await?;
+        Ok(done)
     }
 
     /// Mulai mendaftarkan passkey. Syaratnya sama dengan `begin_totp_enrollment`.
@@ -608,11 +679,11 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         &self,
         access_token: &str,
         password: &str,
-        mfa: Option<&MfaProof>,
+        proof: Option<&MfaProof>,
     ) -> Result<PasskeyEnrollment, ArgusErr> {
         let m = self.mfa()?;
         let w = m.webauthn()?;
-        let (user, records, with_mfa) = self.authorize_enrollment(access_token, password, mfa).await?;
+        let Enrolling { user, sid, records, with_mfa } = self.authorize_enrollment(access_token, password, proof).await?;
         let existing = passkeys(&records)?.iter().map(|p| p.cred_id().clone()).collect();
         // Disimpan di perangkat user, dan harus tetap sama untuk satu user agar perangkat mengenali
         // akunnya. HMAC, bukan hash biasa: tanpa key-nya, id user tidak bisa ditebak dari handle.
@@ -622,7 +693,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             .start_passkey_registration(handle, &user.email, &user.fullname, Some(existing))
             .map_err(|e| ArgusErr::operation("Failed to start passkey registration", e))?;
         Ok(PasskeyEnrollment {
-            token: m.seal(&self.purpose(&format!("enroll-passkey\n{}", user.id)), EnrollBody { pwf: sha256_hex(&user.password_hash), with_mfa, state })?,
+            token: m.seal(&self.purpose(&format!("enroll-passkey\n{}", user.id)), EnrollBody { pwf: sha256_hex(&user.password_hash), sid, with_mfa, state })?,
             options: to_value(&options)?,
         })
     }
@@ -654,15 +725,15 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         &self,
         access_token: &str,
         password: &str,
-        mfa: Option<&MfaProof>,
-    ) -> Result<(AuthUser, Vec<MfaRecord>, bool), ArgusErr> {
-        let Confirmed { user, with_mfa, .. } = self.confirm(access_token, password, mfa).await?;
+        proof: Option<&MfaProof>,
+    ) -> Result<Enrolling, ArgusErr> {
+        let Confirmed { claims, user, with_mfa } = self.confirm_owner(access_token, password, proof).await?;
         if !user.email_verified {
             return Err(ArgusErr::FORBIDDEN);
         }
         let records = self.mfa()?.store.list(user.id).await?;
         check_factor_count(&records)?;
-        Ok((user, records, with_mfa))
+        Ok(Enrolling { user, sid: claims.sid, records, with_mfa })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -682,7 +753,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             return Err(ArgusErr::BADREQUEST);
         }
         let body = &opened.body;
-        if body.pwf != sha256_hex(&user.password_hash) || !self.consume_token(&opened.jti).await? {
+        if body.sid != claims.sid || body.pwf != sha256_hex(&user.password_hash) || !self.consume_token(&opened.jti).await? {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
         let records = store.list(user.id).await?;
@@ -723,19 +794,33 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
     }
 
     /// Ganti semua kode pemulihan; kode lama langsung mati. 400 bila user tidak memakai MFA.
+    ///
+    /// Semua sesi dicabut: kode biasanya diganti karena diduga bocor, dan pencurinya mungkin sudah
+    /// masuk memakainya. Hasilnya memuat sesi baru untuk perangkat ini.
     pub async fn regenerate_recovery_codes(
         &self,
         access_token: &str,
         password: &str,
         mfa: Option<&MfaProof>,
-    ) -> Result<Vec<String>, ArgusErr> {
-        let user = self.confirm(access_token, password, mfa).await?.user;
-        let records = self.mfa()?.store.list(user.id).await?;
+    ) -> Result<RecoveryCodesRenewed, ArgusErr> {
+        let Confirmed { user, with_mfa, .. } = self.confirm(access_token, password, mfa).await?;
+        let store = &self.mfa()?.store;
+        let records = store.list(user.id).await?;
         if !has_factor(&records) {
             return Err(ArgusErr::BADREQUEST);
         }
+        let recovery_codes = uninterrupted({
+            let (tokens, store, user_id) = (self.tokens.clone(), store.clone(), user.id);
+            async move {
+                let codes = store_recovery_codes(&*store, user_id, &records).await?;
+                tokens.revoke_all_for_user(user_id).await?;
+                Ok(codes)
+            }
+        })
+        .await?;
         security_event("recovery_codes_regenerated", Some(user.id));
-        store_recovery_codes(&*self.mfa()?.store, user.id, &records).await
+        let session = if with_mfa { self.issue_tokens(&user, None).await? } else { self.issue_without_mfa(&user).await? };
+        Ok(RecoveryCodesRenewed { recovery_codes, session })
     }
 
     /// Hapus satu faktor. Menghapus faktor terakhir mematikan MFA dan kode pemulihannya.
@@ -847,7 +932,7 @@ async fn activate_factor(
 ) -> Result<Vec<String>, ArgusErr> {
     // Reset password, offboarding, dan pencabutan sesi yang berjalan bersamaan harus menang.
     let current = users.find_by_id(user.id).await?;
-    if !current.is_some_and(|c| c.is_active && c.password_hash == user.password_hash) || !tokens.is_family_active(sid).await? {
+    if !current.is_some_and(|c| c.is_active && c.password_hash == user.password_hash) || !tokens.is_family_active(sid, user.id).await? {
         return Err(ArgusErr::UNAUTHENTICATED);
     }
     if !first {
@@ -895,11 +980,11 @@ async fn check_totp(m: &MfaConfig, user: &AuthUser, records: &[MfaRecord], code:
         let secret = m
             .decrypt(&totp_aad(user.id), &data.secret)
             .ok_or_else(|| ArgusErr::operation_ori("Failed to decrypt TOTP secret; was encryption_key changed?"))?;
-        let Some(step) = m.totp(secret, &user.email)?.check_current(code.trim()) else { continue };
+        let Some(step) = m.totp(secret.clone(), &user.email)?.check_current(code.trim()) else { continue };
         if step <= data.last_step {
             return Ok(false);
         }
-        let new = json_string(&TotpData { last_step: step, ..data })?;
+        let new = json_string(&TotpData { secret: m.encrypt(&totp_aad(user.id), &secret)?, last_step: step })?;
         return m.store.replace_data(&r.id, &r.data, &new).await;
     }
     Ok(false)

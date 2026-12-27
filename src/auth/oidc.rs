@@ -28,6 +28,8 @@ type Client = CoreClient<
 >;
 
 const METADATA_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// Setelah ini metadata lama ditolak: key yang sudah dicabut IdP tidak boleh diterima selamanya.
+const METADATA_MAX_STALE: Duration = Duration::from_secs(24 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct State {
@@ -42,11 +44,17 @@ pub(super) struct OidcClient {
     client_secret: ClientSecret,
     redirect: RedirectUrl,
     refresh_cooldown: Duration,
+    max_age: Duration,
+    max_stale: Duration,
     state: RwLock<State>,
+    last_attempt: tokio::sync::Mutex<Instant>,
 }
 
 impl OidcClient {
     pub async fn new(config: &OidcConfig) -> Result<Self, ArgusErr> {
+        if config.client_id.trim().is_empty() || config.client_secret.trim().is_empty() {
+            return Err(ArgusErr::operation_ori("OIDC client_id and client_secret must not be empty"));
+        }
         let issuer = IssuerUrl::new(config.issuer_url.clone())
             .map_err(|_| ArgusErr::operation_ori("Invalid OIDC issuer URL"))?;
         let redirect = RedirectUrl::new(config.redirect_uri.clone())
@@ -57,6 +65,8 @@ impl OidcClient {
         // Redirect dimatikan untuk mencegah SSRF; timeout mencegah IdP macet menahan request.
         let http = reqwest::ClientBuilder::new()
             .redirect(reqwest::redirect::Policy::none())
+            // JWKS diambil di dalam discovery, sebelum alamatnya sempat diperiksa di `discover`.
+            .https_only(issuer.url().scheme() == "https")
             .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|_| ArgusErr::operation_ori("Failed to build OIDC HTTP client"))?;
@@ -73,6 +83,9 @@ impl OidcClient {
             client_secret,
             redirect,
             refresh_cooldown: config.jwks_refresh_cooldown,
+            max_age: METADATA_MAX_AGE,
+            max_stale: METADATA_MAX_STALE,
+            last_attempt: tokio::sync::Mutex::new(Instant::now()),
             state: RwLock::new(State {
                 client,
                 fetched_at: Instant::now(),
@@ -90,6 +103,12 @@ impl OidcClient {
         let metadata = CoreProviderMetadata::discover_async(issuer.clone(), http)
             .await
             .map_err(|_| ArgusErr::operation_ori("Failed to discover OIDC provider"))?;
+        // Client secret dan code dikirim ke alamat dari metadata, bukan hanya ke issuer.
+        require_https_or_loopback(metadata.authorization_endpoint().url(), "OIDC authorization endpoint")?;
+        require_https_or_loopback(metadata.jwks_uri().url(), "OIDC jwks_uri")?;
+        if let Some(url) = metadata.token_endpoint() {
+            require_https_or_loopback(url.url(), "OIDC token endpoint")?;
+        }
 
         Ok(CoreClient::from_provider_metadata(
             metadata,
@@ -99,43 +118,51 @@ impl OidcClient {
         .set_redirect_uri(redirect.clone()))
     }
 
-    fn client(&self) -> Client {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).client.clone()
+    fn client(&self) -> (Client, Instant) {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (st.client.clone(), st.fetched_at)
     }
 
-    /// Ambil ulang metadata + JWKS. Dengan `force`, hanya jika refresh terakhir lebih lama dari `refresh_cooldown`.
-    async fn refresh(&self, force: bool) -> Result<bool, ArgusErr> {
-        {
-            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
-            let age = st.fetched_at.elapsed();
-            let needed = if force {
-                age >= self.refresh_cooldown
-            } else {
-                age >= METADATA_MAX_AGE
-            };
-            if !needed {
-                return Ok(false);
-            }
+    /// Ganti metadata + JWKS yang diambil pada `seen`. `false` bila baru saja dicoba
+    /// (`refresh_cooldown`, juga setelah gagal). Hanya satu pengambilan berjalan; yang menunggu
+    /// memakai hasilnya.
+    async fn refresh(&self, seen: Instant) -> Result<bool, ArgusErr> {
+        let mut last_attempt = self.last_attempt.lock().await;
+        if self.client().1 != seen {
+            return Ok(true);
         }
-        let fresh = Self::discover(
-            &self.http,
-            &self.issuer,
-            &self.client_id,
-            &self.client_secret,
-            &self.redirect,
-        )
-        .await?;
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.client = fresh;
-        st.fetched_at = Instant::now();
+        if last_attempt.elapsed() < self.refresh_cooldown {
+            return Ok(false);
+        }
+        *last_attempt = Instant::now();
+        let client = Self::discover(&self.http, &self.issuer, &self.client_id, &self.client_secret, &self.redirect).await?;
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = State { client, fetched_at: Instant::now() };
         Ok(true)
+    }
+
+    /// Metadata yang masih segar. Bila IdP gagal dihubungi, yang lama tetap dipakai sampai
+    /// `METADATA_MAX_STALE`: gangguan sesaat di endpoint discovery tidak boleh mematikan SSO.
+    async fn fresh_client(&self) -> Result<Client, ArgusErr> {
+        let (client, fetched_at) = self.client();
+        if fetched_at.elapsed() < self.max_age {
+            return Ok(client);
+        }
+        let refreshed = self.refresh(fetched_at).await;
+        let (client, fetched_at) = self.client();
+        if fetched_at.elapsed() < self.max_stale {
+            if refreshed.is_err() {
+                tracing::warn!("OIDC discovery failed; using cached provider metadata");
+            }
+            return Ok(client);
+        }
+        Err(refreshed.err().unwrap_or(ArgusErr::UNAVAILABLE))
     }
 
     /// Mengembalikan `(authorization_url, session)`. Konsumen wajib menyimpan `session`
     /// dan memberikannya kembali saat callback.
     pub fn authorization_url(&self) -> (String, OidcSession) {
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let client = self.client();
+        let (client, _) = self.client();
         let (url, csrf, nonce) = client
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
@@ -165,10 +192,9 @@ impl OidcClient {
         code: &str,
         session: &OidcSession,
     ) -> Result<OidcUser, ArgusErr> {
-        self.refresh(false).await?;
-
         let token_response = self
-            .client()
+            .fresh_client()
+            .await?
             .exchange_code(AuthorizationCode::new(code.to_owned()))
             .map_err(|_| ArgusErr::operation_ori("OIDC provider has no token endpoint"))?
             .set_pkce_verifier(PkceCodeVerifier::new(session.pkce_verifier.clone()))
@@ -180,7 +206,7 @@ impl OidcClient {
         let nonce = Nonce::new(session.nonce.clone());
 
         let hd = hosted_domain(&id_token.to_string());
-        let client = self.client();
+        let (client, seen) = self.client();
         let verified = id_token
             .claims(&client.id_token_verifier(), &nonce)
             .map(|c| extract_user(c, hd.clone()));
@@ -189,10 +215,10 @@ impl OidcClient {
             Ok(user) => Ok(user),
             Err(e) if is_key_error(&e) => {
                 // Kemungkinan rotasi kunci IdP: ambil JWKS baru lalu coba sekali lagi.
-                if !self.refresh(true).await? {
+                if !self.refresh(seen).await? {
                     return Err(ArgusErr::UNAUTHENTICATED);
                 }
-                let client = self.client();
+                let (client, _) = self.client();
                 id_token
                     .claims(&client.id_token_verifier(), &nonce)
                     .map(|c| extract_user(c, hd.clone()))
@@ -274,5 +300,94 @@ where
         // Code salah/kedaluwarsa/dipakai ulang => kegagalan autentikasi, bukan error server.
         openidconnect::RequestTokenError::ServerResponse(_) => ArgusErr::UNAUTHENTICATED,
         _ => ArgusErr::operation_ori("OIDC token request failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+    };
+
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Idp {
+        down: AtomicBool,
+        discoveries: AtomicU32,
+    }
+
+    /// IdP palsu. `token_endpoint` kosong berarti di server ini juga.
+    async fn idp(token_endpoint: &str) -> (Arc<Idp>, OidcConfig) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let token = if token_endpoint.is_empty() { format!("{base}/token") } else { token_endpoint.to_owned() };
+        let meta = serde_json::json!({
+            "issuer": base, "authorization_endpoint": format!("{base}/auth"), "token_endpoint": token,
+            "jwks_uri": format!("{base}/jwks"), "response_types_supported": ["code"],
+            "subject_types_supported": ["public"], "id_token_signing_alg_values_supported": ["RS256"],
+        })
+        .to_string();
+        let state = Arc::new(Idp::default());
+        let s = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut c, _) = l.accept().await.unwrap();
+                let (s, meta) = (s.clone(), meta.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = c.read(&mut buf).await.unwrap_or(0);
+                    let discovery = buf[..n].starts_with(b"GET /.well-known");
+                    s.discoveries.fetch_add(discovery.into(), SeqCst);
+                    let body = if discovery { meta } else { r#"{"keys":[]}"#.into() };
+                    let status = if s.down.load(SeqCst) { "503 Down" } else { "200 OK" };
+                    let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = c.write_all((head + &body).as_bytes()).await;
+                });
+            }
+        });
+        let mut config = OidcConfig::google("id".into(), "secret".into(), "https://app.x.io/cb".into());
+        config.issuer_url = base;
+        config.jwks_refresh_cooldown = Duration::ZERO;
+        (state, config)
+    }
+
+    #[tokio::test]
+    async fn plaintext_token_endpoint_is_rejected() {
+        let (_, good) = idp("").await;
+        assert!(OidcClient::new(&good).await.is_ok());
+        let (_, bad) = idp("http://idp.example/token").await;
+        assert!(OidcClient::new(&bad).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_idp_outage_does_not_kill_sso_until_the_metadata_is_too_old() {
+        let (state, config) = idp("").await;
+        let mut c = OidcClient::new(&config).await.unwrap();
+        c.max_age = Duration::ZERO; // selalu perlu diperbarui
+        state.down.store(true, SeqCst);
+        assert!(c.fresh_client().await.is_ok());
+        c.max_stale = Duration::ZERO;
+        assert!(c.fresh_client().await.is_err());
+        c.max_stale = METADATA_MAX_STALE;
+        state.down.store(false, SeqCst);
+        let before = c.client().1;
+        assert!(c.fresh_client().await.is_ok() && c.client().1 > before);
+    }
+
+    #[tokio::test]
+    async fn parallel_refreshes_fetch_once() {
+        let (state, config) = idp("").await;
+        let c = OidcClient::new(&config).await.unwrap();
+        let seen = c.client().1;
+        let (a, b, d) = tokio::join!(c.refresh(seen), c.refresh(seen), c.refresh(seen));
+        assert!(a.unwrap() && b.unwrap() && d.unwrap());
+        assert_eq!(state.discoveries.load(SeqCst), 2, "satu saat new, satu untuk ketiganya");
     }
 }

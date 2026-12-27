@@ -46,6 +46,7 @@ enum Bug {
     NoTombstone,
     UnknownFamilyActive,
     ExpiredFamilyActive,
+    FamilyActiveAnyOwner,
     FamilyExpiryMoves,
     FindHidesUsed,
     RevokeAllHitsEveryone,
@@ -302,10 +303,10 @@ impl TokenStore for Memory {
     async fn is_family_revoked(&self, family: &str) -> Result<bool, ArgusErr> {
         Ok(self.db.lock().unwrap().families.get(family).is_some_and(|f| f.revoked))
     }
-    async fn is_family_active(&self, family: &str) -> Result<bool, ArgusErr> {
+    async fn is_family_active(&self, family: &str, user_id: i64) -> Result<bool, ArgusErr> {
         let db = self.db.lock().unwrap();
         let Some(f) = db.families.get(family) else { return Ok(self.is(UnknownFamilyActive)) };
-        Ok(!f.revoked && (self.is(ExpiredFamilyActive) || f.expires_at > Timestamp::now()))
+        Ok(!f.revoked && (self.is(FamilyActiveAnyOwner) || f.user_id == user_id) && (self.is(ExpiredFamilyActive) || f.expires_at > Timestamp::now()))
     }
 }
 
@@ -439,6 +440,7 @@ async fn every_violation_is_caught() {
         (NoTombstone, "revoke_family: is_family_active masih true"),
         (UnknownFamilyActive, "family tidak dikenal harus false (gagal tertutup)"),
         (ExpiredFamilyActive, "family yang kedaluwarsa harus false"),
+        (FamilyActiveAnyOwner, "family milik user lain harus false"),
         (FamilyExpiryMoves, "tidak boleh bergeser saat rotasi"),
         (FindHidesUsed, "mengembalikan None"),
         (RevokeAllHitsEveryone, "revoke_all_for_user tidak boleh mengenai user lain"),

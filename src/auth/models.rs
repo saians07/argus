@@ -46,6 +46,21 @@ pub struct SsoAuthContext {
     pub auth_time: Option<Timestamp>,
 }
 
+/// Hasil `request_email_proof`. Kirim `token` ke `email`, jangan ke respons HTTP.
+pub struct EmailProof {
+    pub email: String,
+    pub token: String,
+}
+
+/// Hasil `reset_password`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordReset {
+    pub user_id: i64,
+    /// Login password-nya tadi terkunci sampai setahun karena terus ditebak, dan ia belum memakai
+    /// MFA. Setelah login, arahkan ke pendaftaran MFA, yang dikonfirmasi lewat email.
+    pub recommend_mfa: bool,
+}
+
 /// Hasil `confirm_email_change`. Kirim pemberitahuan ke `old_email`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmailChanged {

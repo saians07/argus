@@ -19,12 +19,13 @@ pub const MAX_PASSWORD_LEN: usize = 1024;
 const QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Validasi password baru: panjang (karakter, bukan byte), pola lemah, daftar password umum, lalu
-/// data kebocoran bila dikonfigurasi. Cek jaringan terakhir, supaya hanya kandidat layak yang dicek.
-pub async fn validate_new(policy: &PasswordPolicy, password: &str) -> Result<(), ArgusErr> {
+/// data kebocoran bila dikonfigurasi. `email` dan `name` pemilik tidak boleh termuat. Cek jaringan terakhir, supaya hanya kandidat layak yang dicek.
+pub async fn validate_new(policy: &PasswordPolicy, password: &str, email: &str, name: &str) -> Result<(), ArgusErr> {
     if password.chars().count() < policy.min_length
         || password.len() > MAX_PASSWORD_LEN
         || is_weak(password)
         || is_common(password)
+        || is_personal(password, email, name)
     {
         return Err(ArgusErr::BADREQUEST);
     }
@@ -34,6 +35,15 @@ pub async fn validate_new(policy: &PasswordPolicy, password: &str) -> Result<(),
         return Err(ArgusErr::BADREQUEST);
     }
     Ok(())
+}
+
+/// Memuat email, bagian sebelum `@`, atau nama lengkap pemiliknya. Pemisah dan huruf besar
+/// diabaikan. Yang lebih pendek dari 4 huruf dilewati, karena wajar muncul di kalimat apa pun.
+fn is_personal(password: &str, email: &str, name: &str) -> bool {
+    let squash = |s: &str| s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let password = squash(password);
+    let local = email.split(['@', '+']).next().unwrap_or(email);
+    [email, local, name].map(squash).iter().any(|p| p.chars().count() >= 4 && password.contains(p.as_str()))
 }
 
 /// Lihat `data/README.md` untuk asal daftarnya.
@@ -46,6 +56,21 @@ fn is_common(password: &str) -> bool {
 /// Memori terkecil yang disarankan OWASP untuk Argon2id. Di bawahnya, iterasi sebanyak apa pun tidak
 /// menahan penebakan paralel dengan GPU.
 const MIN_MEMORY_KIB: u32 = 7 * 1024;
+
+/// Batas hash yang mau diverifikasi. Hash impor boleh lebih kuat dari bawaan, tetapi parameter
+/// raksasa (satu baris rusak atau disusupkan) menahan izin Argon2 selamanya dan mematikan semua
+/// login. Biaya total maksimum sekitar 50 kali bawaan.
+const MAX_MEMORY_KIB: u32 = 256 * 1024;
+const MAX_COST: u64 = 2 * 1024 * 1024;
+const MAX_LANES: u32 = 16;
+
+fn is_affordable(hash: &PasswordHash) -> bool {
+    let Ok(p) = Params::try_from(hash) else { return false };
+    p.m_cost() <= MAX_MEMORY_KIB
+        && u64::from(p.m_cost()) * u64::from(p.t_cost()) <= MAX_COST
+        && p.p_cost() <= MAX_LANES
+        && hash.hash.is_some_and(|h| (16..=64).contains(&h.len()))
+}
 
 /// Parameter untuk memperbarui hash ini, atau `None` bila tidak perlu: algoritmanya sudah benar,
 /// memorinya minimal `MIN_MEMORY_KIB`, dan biayanya (memori x iterasi) minimal sama dengan bawaan.
@@ -125,8 +150,8 @@ pub fn verify(password: &str, hash: &str) -> Result<bool, ArgusErr> {
     }
     // Hash rusak di storage diperlakukan sebagai gagal login (bukan 501) agar tidak
     // membedakan akun dan tidak membocorkan detail parser; dicatat tanpa isi hash.
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        tracing::error!("stored password hash is malformed; treating as failed login");
+    let Some(parsed) = PasswordHash::new(hash).ok().filter(is_affordable) else {
+        tracing::error!("stored password hash is malformed or too expensive; treating as failed login");
         verify_dummy(password);
         return Ok(false);
     };
@@ -149,14 +174,17 @@ pub fn verify_dummy(password: &str) {
 /// Izin semaphore dipindahkan KE DALAM closure blocking: jika request dibatalkan (klien putus)
 /// pekerjaan yang sudah berjalan tetap memegang izinnya sampai selesai, sehingga batas
 /// konkurensi tidak bisa ditembus dengan membatalkan request.
-async fn run_limited<T, F>(limit: &Arc<Semaphore>, work: F) -> Result<T, ArgusErr>
+async fn run_limited<T, F>(limits: &[&Arc<Semaphore>], work: F) -> Result<T, ArgusErr>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let permit = acquire(limit).await?;
+    let mut permits = Vec::with_capacity(limits.len());
+    for limit in limits {
+        permits.push(acquire(limit).await?);
+    }
     spawn_blocking(move || {
-        let _permit = permit;
+        let _permits = permits;
         work()
     })
     .await
@@ -164,11 +192,17 @@ where
 }
 
 pub async fn hash_async(limit: &Arc<Semaphore>, password: String) -> Result<String, ArgusErr> {
-    run_limited(limit, move || hash(&password)).await?
+    run_limited(&[limit], move || hash(&password)).await?
+}
+
+/// Untuk registrasi. `share` lebih kecil dari `limit`, supaya banjir pendaftaran tidak menghabiskan
+/// semua izin dan membuat login ikut 503.
+pub async fn hash_for_signup(share: &Arc<Semaphore>, limit: &Arc<Semaphore>, password: String) -> Result<String, ArgusErr> {
+    run_limited(&[share, limit], move || hash(&password)).await?
 }
 
 pub async fn rehash_async(limit: &Arc<Semaphore>, password: String, params: Params) -> Result<String, ArgusErr> {
-    run_limited(limit, move || hash_with(&password, params)).await?
+    run_limited(&[limit], move || hash_with(&password, params)).await?
 }
 
 pub async fn verify_async(
@@ -176,13 +210,13 @@ pub async fn verify_async(
     password: String,
     hash: String,
 ) -> Result<bool, ArgusErr> {
-    run_limited(limit, move || verify(&password, &hash)).await?
+    run_limited(&[limit], move || verify(&password, &hash)).await?
 }
 
 /// Error antrian (503) WAJIB diteruskan: kalau ditelan, saat pool penuh email tak dikenal dijawab
 /// 401 sementara email terdaftar dijawab 503.
 pub async fn verify_dummy_async(limit: &Arc<Semaphore>, password: String) -> Result<(), ArgusErr> {
-    run_limited(limit, move || verify_dummy(&password)).await
+    run_limited(&[limit], move || verify_dummy(&password)).await
 }
 
 /// Antrian dibatasi oleh timeout: lewat batas ini request ditolak 503 alih-alih menumpuk.
@@ -199,6 +233,24 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn hashes_with_absurd_cost_are_treated_as_corrupt() {
+        let phc = |m, t, p| {
+            let real = hash("a-long-password").unwrap();
+            let tail = real.splitn(5, '$').nth(4).unwrap().to_owned();
+            format!("$argon2id$v=19$m={m},t={t},p={p}${tail}")
+        };
+        let affordable = |h: String| PasswordHash::new(&h).ok().is_some_and(|h| is_affordable(&h));
+        assert!(affordable(hash("a-long-password").unwrap()));
+        assert!(affordable(phc(65536, 3, 4)), "impor RFC 9106");
+        for (m, t, p) in [(19456, u32::MAX, 1), (4_000_000, 1, 1), (262_144, 9, 1), (65536, 1, 200)] {
+            assert!(!affordable(phc(m, t, p)), "m={m} t={t} p={p}");
+        }
+        let started = std::time::Instant::now();
+        assert!(!verify("a-long-password", &phc(19456, u32::MAX, 1)).unwrap());
+        assert!(started.elapsed().as_secs() < 5);
+    }
 
     #[test]
     fn rehash_only_for_outdated_parameters() {
@@ -232,12 +284,12 @@ mod tests {
     #[tokio::test]
     async fn length_policy_and_common_list() {
         let strict = PasswordPolicy::default();
-        assert!(validate_new(&strict, "kuda-hijau-x92").await.is_err(), "14 karakter");
-        assert!(validate_new(&strict, "kuda-hijau-x921").await.is_ok(), "15 karakter");
+        assert!(validate_new(&strict, "kuda-hijau-x92", "", "").await.is_err(), "14 karakter");
+        assert!(validate_new(&strict, "kuda-hijau-x921", "", "").await.is_ok(), "15 karakter");
         // ada di daftar umum, lolos panjang dan pola
         for common in ["1qaz2wsx3edc4rfv", "1QAZ2wsx3edc4rfv"] {
             assert!(!is_weak(common));
-            assert!(validate_new(&strict, common).await.is_err(), "{common}");
+            assert!(validate_new(&strict, common, "", "").await.is_err(), "{common}");
         }
     }
 
@@ -248,12 +300,12 @@ mod tests {
             "", "short", "123456789012", "210987654321", "abcdefghijkl", "aaaaaaaaaaaa", "abababababab",
             "password1234", "Password123!", "qwertyuiop12", "😀😀😀", "😀😀😀😀😀😀😀😀😀😀😀😀",
         ] {
-            assert!(validate_new(&policy, bad).await.is_err(), "{bad:?} seharusnya ditolak");
+            assert!(validate_new(&policy, bad, "", "").await.is_err(), "{bad:?} seharusnya ditolak");
         }
         for ok in ["correct-horse-battery", "Tr0ub4dor&3-xkcd", "😀🚀🌈🔥🍀🎲🧩🔑🎸🍉🌙⭐", "kuda-hijau-melompat-92"] {
-            assert!(validate_new(&policy, ok).await.is_ok(), "{ok:?} seharusnya diterima");
+            assert!(validate_new(&policy, ok, "", "").await.is_ok(), "{ok:?} seharusnya diterima");
         }
-        assert!(validate_new(&policy, &"x1".repeat(600)).await.is_err(), "di atas 1024 byte");
+        assert!(validate_new(&policy, &"x1".repeat(600), "", "").await.is_err(), "di atas 1024 byte");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -268,7 +320,7 @@ mod tests {
         for _ in 0..10 {
             let limit = limit.clone();
             let task = tokio::spawn(async move {
-                let _ = run_limited(&limit, || {
+                let _ = run_limited(&[&limit], || {
                     let now = RUNNING.fetch_add(1, Ordering::SeqCst) + 1;
                     PEAK.fetch_max(now, Ordering::SeqCst);
                     std::thread::sleep(Duration::from_millis(60));

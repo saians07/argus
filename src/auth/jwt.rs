@@ -11,6 +11,8 @@ use super::{
 use crate::errors::error::ArgusErr;
 
 pub(super) const MAX_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(60 * 60);
+/// `exp` dalam detik bulat: di bawah ini token sudah mati saat diterbitkan.
+pub(super) const MIN_TTL: Duration = Duration::from_secs(1);
 pub(super) const MAX_SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 pub(super) const MAX_EMAIL_VERIFICATION_TTL: Duration = Duration::from_secs(60 * 60);
 /// Masa berlaku token reset password: singkat karena token ini setara dengan mengambil alih akun.
@@ -22,6 +24,8 @@ pub(super) enum EmailTokenPurpose {
     Verification,
     PasswordReset,
     EmailChange,
+    /// Bukti menguasai email akun saat ini, untuk user yang belum punya MFA.
+    OwnerProof,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -33,7 +37,7 @@ pub(super) struct EmailTokenClaims {
     /// sekali pakai tanpa tabel tambahan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pwf: Option<String>,
-    /// Sesi yang meminta ganti email: permintaannya ikut mati begitu sesi itu berakhir.
+    /// Sesi yang meminta ganti email atau bukti pemilik: permintaannya ikut mati begitu sesi itu berakhir.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,
     iss: String,
@@ -107,26 +111,28 @@ impl JwtManager {
         let mut verifying_keys = vec![VerifyingKey::load(&public_key_pem, algorithm)?];
         for old in &previous_keys {
             let key = VerifyingKey::load(&old.public_key_pem, old.algorithm)?;
-            if verifying_keys.iter().any(|k| k.kid == key.kid) {
+            if verifying_keys.iter().any(|k| k.kid == key.kid && k.algorithm == key.algorithm) {
                 return Err(ArgusErr::operation_ori("Duplicate JWT key in previous_keys"));
             }
             verifying_keys.push(key);
         }
 
-        if audience.trim().is_empty() {
-            return Err(ArgusErr::operation_ori("JWT audience must not be empty"));
+        // Spasi di ujung hampir pasti salah ketik, dan baris baru dipakai Argus sebagai pemisah.
+        for (name, value) in [("audience", &audience), ("issuer", &issuer)] {
+            if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
+                return Err(ArgusErr::operation_ori(format!(
+                    "JWT {name} must not be empty, padded with spaces, or contain control characters"
+                )));
+            }
         }
         // `#` memisahkan audience token verifikasi. Tanpa larangan ini, app ber-audience
         // "app#email-verification" dan app "app" yang berbagi key + issuer saling menerima token.
         if audience.contains('#') {
             return Err(ArgusErr::operation_ori("JWT audience must not contain '#'"));
         }
-        if issuer.trim().is_empty() {
-            return Err(ArgusErr::operation_ori("JWT issuer must not be empty"));
-        }
-        if access_token_ttl.is_zero() || access_token_ttl > MAX_ACCESS_TOKEN_TTL {
+        if access_token_ttl < MIN_TTL || access_token_ttl > MAX_ACCESS_TOKEN_TTL {
             return Err(ArgusErr::operation_ori(
-                "Access token TTL must be > 0 and <= 1 hour",
+                "Access token TTL must be >= 1 second and <= 1 hour",
             ));
         }
 
@@ -157,11 +163,12 @@ impl JwtManager {
         encode(&header, claims, &self.encoding_key).map_err(|e| ArgusErr::operation("Failed to sign JWT", e))
     }
 
-    /// Algoritma ditentukan oleh key yang ditunjuk `kid`, bukan oleh header token.
+    /// Algoritmanya harus milik key terdaftar yang ditunjuk `kid`. Satu key RSA boleh terdaftar untuk
+    /// dua algoritma, supaya RS256 bisa dipindah ke PS256 lewat `previous_keys`.
     fn decode<T: serde::de::DeserializeOwned>(&self, typ: &str, token: &str, audience: &str, leeway: u64) -> Result<T, ArgusErr> {
         let header = decode_header(token).map_err(|_| ArgusErr::UNAUTHENTICATED)?;
         let kid = header.kid.as_deref().ok_or(ArgusErr::UNAUTHENTICATED)?;
-        let key = self.verifying_keys.iter().find(|k| k.kid == kid).ok_or(ArgusErr::UNAUTHENTICATED)?;
+        let key = self.verifying_keys.iter().find(|k| k.kid == kid && k.algorithm == header.alg).ok_or(ArgusErr::UNAUTHENTICATED)?;
         if header.typ.as_deref() != Some(typ) {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
@@ -207,6 +214,7 @@ impl JwtManager {
             EmailTokenPurpose::Verification => "email-verification",
             EmailTokenPurpose::PasswordReset => "password-reset",
             EmailTokenPurpose::EmailChange => "email-change",
+            EmailTokenPurpose::OwnerProof => "owner-proof",
         };
         format!("{}#{suffix}", self.audience)
     }

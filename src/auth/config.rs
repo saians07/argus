@@ -11,8 +11,8 @@ pub struct AuthConfig {
     /// tetap pilihan user, tetapi yang sudah mendaftar selalu diminta di setiap login. Mengubahnya
     /// kembali ke `None` mematikan MFA untuk semua user.
     pub mfa: Option<MfaConfig>,
-    /// Batas percobaan login dan pengiriman email. `RateLimits::in_memory()` cukup untuk satu
-    /// instance; untuk beberapa instance pakai limiter bersama (mis. `IrisRateLimiter`).
+    /// Batas percobaan login dan pengiriman email. Produksi: limiter lewat
+    /// database (mis. `IrisRateLimiter`). `RateLimits::in_memory()` hanya untuk pengembangan dan tes.
     pub rate_limits: RateLimits,
     /// Batas operasi hash/verify password Argon2 yang berjalan bersamaan (1..=64).
     /// Argon2 default memakai ~19 MiB per operasi; sesuaikan dengan memori & jumlah core.
@@ -48,21 +48,32 @@ impl AuthConfig {
 #[derive(Clone)]
 pub struct PasswordPolicy {
     /// Panjang minimum dalam karakter (8..=64). Default 15, batas NIST SP 800-63B-4 untuk password
-    /// sebagai satu-satunya faktor. Nilai lebih kecil hanya wajar bila ada faktor kedua.
+    /// sebagai satu-satunya faktor. Di bawah itu hanya wajar bila aplikasi MEWAJIBKAN MFA untuk semua
+    /// user (`mfa_status`); mengisi `AuthConfig::mfa` saja tidak cukup, karena MFA opsional per user.
     pub min_length: usize,
     /// Pengecekan password bocor, mis. `HibpChecker`. Default `None`.
     pub breach_checker: Option<Arc<dyn BreachedPasswordChecker>>,
+    /// Waktu minimum jawaban 401 di `login`. Isi bila Anda mengimpor hash yang lebih berat dari
+    /// bawaan: tanpa ini akun impor dijawab lebih lambat daripada email yang tidak terdaftar.
+    /// Pilih nilai di atas waktu verifikasi hash terberat, termasuk saat server sibuk. Default nol,
+    /// maks. 10 detik.
+    pub failed_login_time: Duration,
 }
 
 impl Default for PasswordPolicy {
     fn default() -> Self {
-        Self { min_length: 15, breach_checker: None }
+        Self { min_length: 15, breach_checker: None, failed_login_time: Duration::ZERO }
     }
 }
 
 impl PasswordPolicy {
     pub fn with_min_length(mut self, chars: usize) -> Self {
         self.min_length = chars;
+        self
+    }
+
+    pub fn with_failed_login_time(mut self, time: Duration) -> Self {
+        self.failed_login_time = time;
         self
     }
 

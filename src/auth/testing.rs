@@ -167,16 +167,18 @@ impl Ctx {
 
     async fn assert_alive(&self, name: &str, rule: &str) {
         let (family, t) = (self.family(name), self.tokens());
-        assert!(ok("is_family_active", t.is_family_active(&family).await), "{rule}: is_family_active = false");
+        let stored = some("find", t.find(&self.token(name)).await);
+        assert!(ok("is_family_active", t.is_family_active(&family, stored.user_id).await), "{rule}: is_family_active = false");
         assert!(!ok("is_family_revoked", t.is_family_revoked(&family).await), "{rule}: is_family_revoked = true");
-        assert!(!some("find", t.find(&self.token(name)).await).revoked, "{rule}: find().revoked = true");
+        assert!(!stored.revoked, "{rule}: find().revoked = true");
     }
 
     async fn assert_revoked(&self, name: &str, rule: &str) {
         let (family, t) = (self.family(name), self.tokens());
-        assert!(!ok("is_family_active", t.is_family_active(&family).await), "{rule}: is_family_active masih true");
+        let stored = some("find", t.find(&self.token(name)).await);
+        assert!(!ok("is_family_active", t.is_family_active(&family, stored.user_id).await), "{rule}: is_family_active masih true");
         assert!(ok("is_family_revoked", t.is_family_revoked(&family).await), "{rule}: is_family_revoked masih false");
-        assert!(some("find", t.find(&self.token(name)).await).revoked, "{rule}: find().revoked masih false");
+        assert!(stored.revoked, "{rule}: find().revoked masih false");
         let consumed = ok("consume", t.consume(&self.token(name)).await);
         assert!(consumed.is_none(), "{rule}: refresh token-nya masih bisa dipakai");
     }
@@ -509,9 +511,9 @@ pub async fn token_store(users: Arc<dyn UserRepository>, tokens: Arc<dyn TokenSt
     // family yang tidak dikenal dan yang kedaluwarsa
     let unknown = c.family("tidak-ada");
     assert!(!ok("is_family_revoked", t.is_family_revoked(&unknown).await), "is_family_revoked: family tidak dikenal harus false");
-    assert!(!ok("is_family_active", t.is_family_active(&unknown).await), "is_family_active: family tidak dikenal harus false (gagal tertutup)");
+    assert!(!ok("is_family_active", t.is_family_active(&unknown, uid).await), "is_family_active: family tidak dikenal harus false (gagal tertutup)");
     ok("store", t.store(uid, &c.family("lewat"), now - SignedDuration::from_secs(60), &c.token("lewat"), exp).await);
-    assert!(!ok("is_family_active", t.is_family_active(&c.family("lewat")).await), "is_family_active: family yang kedaluwarsa harus false");
+    assert!(!ok("is_family_active", t.is_family_active(&c.family("lewat"), uid).await), "is_family_active: family yang kedaluwarsa harus false");
 
     // consume sekali pakai
     let used = some("consume", t.consume(&c.token("s")).await);
@@ -520,7 +522,8 @@ pub async fn token_store(users: Arc<dyn UserRepository>, tokens: Arc<dyn TokenSt
     assert!(ok("consume", t.consume(&c.token("s")).await).is_none(), "consume: token yang sudah dipakai harus None");
     assert!(ok("consume", t.consume(&c.token("tidak-ada")).await).is_none(), "consume: token yang tidak ada harus None");
     assert!(some("find setelah consume", t.find(&c.token("s")).await).revoked, "find: token yang sudah dipakai harus tetap ada dengan revoked = true (deteksi reuse)");
-    assert!(ok("is_family_active", t.is_family_active(&c.family("s")).await), "consume tidak boleh mencabut family");
+    assert!(!ok("is_family_active", t.is_family_active(&c.family("s"), other).await), "is_family_active: family milik user lain harus false");
+    assert!(ok("is_family_active", t.is_family_active(&c.family("s"), uid).await), "consume tidak boleh mencabut family");
     assert!(!some("find", t.find(&c.token("s2")).await).revoked, "consume tidak boleh mengenai token lain di family");
 
     // revoke_family
