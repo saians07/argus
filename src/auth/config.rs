@@ -21,13 +21,14 @@ pub struct AuthConfig {
     /// Rekomendasi: `true`. Pastikan user yang sudah ada punya `email_verified = true` sebelum
     /// mengaktifkannya.
     pub require_verified_email: bool,
-    /// Masa berlaku token verifikasi email. Default 10 menit, maks. 1 jam. Bila terlewat, minta yang
-    /// baru lewat `request_email_verification`.
+    /// Masa berlaku token verifikasi email. Default dan maks. 1 jam. Bila terlewat, minta yang
+    /// baru lewat `request_email_verification`. Makin pendek, makin banyak email yang bisa dipicu orang
+    /// lain ke satu alamat (`RateLimits::email_verification_max` per masa berlaku).
     pub email_verification_ttl: Duration,
 }
 
 impl AuthConfig {
-    /// Nilai bawaan: email wajib terverifikasi, token verifikasi 10 menit, 4 operasi password
+    /// Nilai bawaan: email wajib terverifikasi, token verifikasi 1 jam, 4 operasi password
     /// bersamaan, tanpa SSO dan MFA. Ubah lewat field-nya:
     /// `AuthConfig { mfa: Some(..), ..AuthConfig::new(jwt, limits) }`.
     pub fn new(jwt: JwtConfig, rate_limits: RateLimits) -> Self {
@@ -39,7 +40,7 @@ impl AuthConfig {
             rate_limits,
             max_concurrent_password_ops: 4,
             require_verified_email: true,
-            email_verification_ttl: Duration::from_secs(10 * 60),
+            email_verification_ttl: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -53,7 +54,7 @@ pub struct PasswordPolicy {
     pub min_length: usize,
     /// Pengecekan password bocor, mis. `HibpChecker`. Default `None`.
     pub breach_checker: Option<Arc<dyn BreachedPasswordChecker>>,
-    /// Waktu minimum jawaban 401 di `login`. Isi bila Anda mengimpor hash yang lebih berat dari
+    /// Waktu minimum jawaban 401 dan 429 di `login`. Isi bila Anda mengimpor hash yang lebih berat dari
     /// bawaan: tanpa ini akun impor dijawab lebih lambat daripada email yang tidak terdaftar.
     /// Pilih nilai di atas waktu verifikasi hash terberat, termasuk saat server sibuk. Default nol,
     /// maks. 10 detik.
@@ -165,7 +166,8 @@ pub struct OidcConfig {
     /// Buat akun otomatis untuk identitas SSO baru. Default `false`.
     pub auto_provision: bool,
     /// Jeda minimum antar refresh JWKS yang dipicu kegagalan verifikasi (rotasi key IdP).
-    /// Mencegah penyerang memaksa fetch berulang dengan `kid` palsu. Default 60 detik.
+    /// Mencegah penyerang memaksa fetch berulang dengan `kid` palsu. Default 60 detik, 1 detik sampai
+    /// 1 jam.
     pub jwks_refresh_cooldown: Duration,
     /// Klaim `hd` membuktikan akun dikelola Workspace domain itu, bukan akun Google pribadi.
     ///

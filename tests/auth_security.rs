@@ -114,9 +114,9 @@ impl UserRepository for Users {
         u.email_verified = true;
         Ok(true)
     }
-    async fn reset_password(&self, uid: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+    async fn reset_password(&self, uid: i64, email: &str, expected: &str, new: &str) -> Result<bool, ArgusErr> {
         let mut rows = self.rows.lock().unwrap();
-        let Some(u) = rows.iter_mut().find(|u| u.id == uid && u.is_active && u.password_hash == expected) else {
+        let Some(u) = rows.iter_mut().find(|u| u.id == uid && u.is_active && u.email == email && u.password_hash == expected) else {
             return Ok(false);
         };
         u.password_hash = new.into();
@@ -248,6 +248,7 @@ fn config(oidc: Option<OidcConfig>) -> AuthConfig {
         password: PasswordPolicy::default(),
         rate_limits: {
             let mut l = RateLimits::in_memory(); // cooldown email diuji di unit test
+            l.email_verification_max = u32::MAX;
             l.email.max = u32::MAX;
             l
         },
@@ -544,10 +545,11 @@ async fn b2_jwks_rotation_does_not_break_sso() {
     let c = c
         .with_auto_provision(true)
         .with_allowed_domains(vec!["corp.id".into()])
-        .with_jwks_refresh_cooldown(Duration::ZERO);
+        .with_jwks_refresh_cooldown(Duration::from_secs(1));
     let (a, _, _) = mk(Some(c)).await;
     assert!(a.oidc_callback("code", "S", &session()).await.is_ok());
     st.lock().unwrap().key = "idp2"; // IdP merotasi key
+    tokio::time::sleep(Duration::from_millis(1100)).await; // lewati jedanya
     assert!(a.oidc_callback("code", "S", &session()).await.is_ok(), "harus refresh JWKS lalu berhasil");
 }
 
@@ -591,7 +593,7 @@ async fn b6_google_hd_claim_is_enforced_end_to_end() {
 async fn b3_pkce_s256_sent_and_verifier_used() {
     let (c, st) = idp(claims("v", "v@corp.id", true), "N").await;
     let (a, _, _) = mk(Some(c.with_auto_provision(true).with_allowed_domains(vec!["corp.id".into()]))).await;
-    let (url, s) = a.oidc_authorization_url().unwrap();
+    let (url, s) = a.oidc_authorization_url().await.unwrap();
     assert!(url.contains("code_challenge="), "{url}");
     assert!(url.contains("code_challenge_method=S256"), "{url}");
     assert!(url.contains(&format!("state={}", s.csrf_state)));

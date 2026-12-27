@@ -79,7 +79,7 @@ pub trait UserRepository: Send + Sync + 'static {
 
     /// Tautkan identitas SSO ke user yang sudah ada. Implementasi wajib menjaga
     /// `UNIQUE(issuer, subject)` dan `UNIQUE(user_id, issuer)`, serta mengembalikan error
-    /// jika user sudah punya identitas dari issuer tsb, atau email-nya bukan lagi `expected_email`
+    /// jika akun nonaktif, user sudah punya identitas dari issuer tsb, atau email-nya bukan lagi `expected_email`
     /// (dicek di transaksi yang sama: identitas ini hanya membuktikan email tersebut).
     ///
     /// Dalam transaksi yang SAMA wajib mengosongkan `password_hash`: akun menjadi SSO-only.
@@ -98,7 +98,8 @@ pub trait UserRepository: Send + Sync + 'static {
     /// lewat IdP (email_verified). Dalam SATU transaksi dan hanya jika akun masih belum
     /// terverifikasi: kosongkan `password_hash` (password lama tidak berlaku lagi), set
     /// `email_verified = true`, tautkan identitas `(issuer, subject)`, dan cabut semua sesi.
-    /// Wajib mengembalikan error jika akun sudah terverifikasi (mencegah takeover akun sah).
+    /// Wajib mengembalikan error jika akun sudah terverifikasi (mencegah takeover akun sah) atau
+    /// nonaktif.
     async fn claim_unverified_with_identity(
         &self,
         user_id: i64,
@@ -120,19 +121,22 @@ pub trait UserRepository: Send + Sync + 'static {
     ) -> Result<bool, ArgusErr>;
 
     /// Reset password: set `password_hash = new_hash` DAN `email_verified = true` dalam SATU
-    /// statement/transaksi, hanya jika `password_hash` saat ini masih `expected_hash` (boleh
-    /// kosong untuk akun SSO) dan akun aktif. Identitas SSO tidak disentuh.
+    /// statement/transaksi, hanya jika email saat ini masih `expected_email`, `password_hash`
+    /// masih `expected_hash` (boleh kosong untuk akun SSO), dan akun aktif. Identitas SSO tidak
+    /// disentuh. Tanpa syarat email, tautan reset di kotak masuk LAMA tetap menang atas ganti email
+    /// yang commit di antaranya.
     /// `true` jika baris berubah. Pembanding `expected_hash` inilah yang membuat dua token reset
     /// yang dipakai bersamaan tidak bisa sama-sama berhasil. Semua sesi dicabut di transaksi yang sama.
     async fn reset_password(
         &self,
         user_id: i64,
+        expected_email: &str,
         expected_hash: &str,
         new_hash: &str,
     ) -> Result<bool, ArgusErr>;
 
-    /// Seperti `reset_password`, termasuk pencabutan semua sesi, tetapi status verifikasi email
-    /// TIDAK berubah.
+    /// Seperti `reset_password`, termasuk pencabutan semua sesi, tetapi tanpa syarat email dan status
+    /// verifikasinya TIDAK berubah.
     async fn change_password(
         &self,
         user_id: i64,

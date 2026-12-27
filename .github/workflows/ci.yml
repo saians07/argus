@@ -2,6 +2,9 @@ name: CI
 on:
   push:
   pull_request:
+  # Advisory baru bisa muncul tanpa ada push. GitHub hanya menjalankannya dari branch default.
+  schedule:
+    - cron: "17 1 * * *"
 
 permissions:
   contents: read
@@ -9,6 +12,7 @@ permissions:
 # Action di-pin ke SHA commit: tag bisa dipindahkan ke kode lain, SHA tidak.
 jobs:
   test:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

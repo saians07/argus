@@ -42,7 +42,7 @@ pub(super) struct EmailTokenClaims {
     pub sid: Option<String>,
     iss: String,
     aud: String,
-    jti: String,
+    pub jti: String,
     iat: u64,
     exp: u64,
 }

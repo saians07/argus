@@ -25,12 +25,15 @@ enum Bug {
     LinkIgnoresEmail,
     LinkWipesOnFailure,
     LinkKeepsSessions,
+    LinkInactive,
+    ClaimInactive,
     ClaimTakesVerified,
     ClaimKeepsSessions,
     VerifyKeepsSessions,
     VerifyTwice,
     ResetKeepsSessions,
     ResetIgnoresExpected,
+    ResetIgnoresEmail,
     ResetRace,
     ChangeKeepsSessions,
     ChangeVerifiesEmail,
@@ -48,6 +51,8 @@ enum Bug {
     ExpiredFamilyActive,
     FamilyActiveAnyOwner,
     FamilyExpiryMoves,
+    StoreForeignFamily,
+    StoreOverwritesToken,
     FindHidesUsed,
     RevokeAllHitsEveryone,
     MfaInsertOverwrites,
@@ -163,6 +168,9 @@ impl UserRepository for Memory {
     }
     async fn link_identity(&self, id: i64, email: &str, iss: &str, sub: &str) -> Result<(), ArgusErr> {
         let mut db = self.db.lock().unwrap();
+        if self.is(LinkInactive) && db.active(id).is_none() {
+            return db.add_identity(id, iss, sub);
+        }
         if !self.is(LinkIgnoresEmail) && !db.active(id).is_some_and(|u| u.email == email) {
             return Err(ArgusErr::FORBIDDEN);
         }
@@ -181,6 +189,9 @@ impl UserRepository for Memory {
     async fn claim_unverified_with_identity(&self, id: i64, iss: &str, sub: &str) -> Result<(), ArgusErr> {
         let mut db = self.db.lock().unwrap();
         let any = self.is(ClaimTakesVerified);
+        if self.is(ClaimInactive) && db.active(id).is_none() && db.users.iter().any(|u| u.id == id) {
+            return db.add_identity(id, iss, sub);
+        }
         if !db.active(id).is_some_and(|u| any || !u.email_verified) {
             return Err(ArgusErr::FORBIDDEN);
         }
@@ -204,7 +215,10 @@ impl UserRepository for Memory {
         }
         Ok(true)
     }
-    async fn reset_password(&self, id: i64, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+    async fn reset_password(&self, id: i64, email: &str, expected: &str, new: &str) -> Result<bool, ArgusErr> {
+        if !self.is(ResetIgnoresEmail) && !self.db.lock().unwrap().users.iter().any(|u| u.id == id && u.email == email) {
+            return Ok(false);
+        }
         if self.is(InactiveCanReset) {
             self.db.lock().unwrap().users.iter_mut().filter(|u| u.id == id).for_each(|u| u.is_active = true);
         }
@@ -262,6 +276,10 @@ impl UserRepository for Memory {
 impl TokenStore for Memory {
     async fn store(&self, user_id: i64, family: &str, family_expires_at: Timestamp, token: &str, expires_at: Timestamp) -> Result<(), ArgusErr> {
         let mut db = self.db.lock().unwrap();
+        let foreign = db.families.get(family).is_some_and(|f| f.user_id != user_id);
+        if (foreign && !self.is(StoreForeignFamily)) || (db.tokens.contains_key(token) && !self.is(StoreOverwritesToken)) {
+            return Err(ArgusErr::BADREQUEST);
+        }
         let f = db.families.entry(family.into()).or_insert(Family { user_id, expires_at: family_expires_at, revoked: false });
         if self.is(FamilyExpiryMoves) {
             f.expires_at = family_expires_at;
@@ -419,12 +437,15 @@ async fn every_violation_is_caught() {
         (LinkIgnoresEmail, "link_identity: expected_email yang tidak cocok"),
         (LinkWipesOnFailure, "link_identity yang gagal"),
         (LinkKeepsSessions, "link_identity harus mencabut"),
+        (LinkInactive, "link_identity: akun nonaktif harus error"),
+        (ClaimInactive, "claim_unverified_with_identity: akun nonaktif harus error"),
         (ClaimTakesVerified, "yang sudah terverifikasi harus error (takeover)"),
         (ClaimKeepsSessions, "claim_unverified_with_identity harus mencabut"),
         (VerifyKeepsSessions, "verify_email_with_password harus mencabut"),
         (VerifyTwice, "verify_email_with_password pada akun terverifikasi"),
         (ResetKeepsSessions, "reset_password harus mencabut"),
         (ResetIgnoresExpected, "reset_password: expected_hash yang tidak cocok"),
+        (ResetIgnoresEmail, "reset_password: expected_email yang tidak cocok"),
         (ResetRace, "reset_password dengan expected_hash yang sama"),
         (ChangeKeepsSessions, "change_password harus mencabut"),
         (ChangeVerifiesEmail, "change_password tidak boleh mengubah email_verified"),
@@ -442,6 +463,8 @@ async fn every_violation_is_caught() {
         (ExpiredFamilyActive, "family yang kedaluwarsa harus false"),
         (FamilyActiveAnyOwner, "family milik user lain harus false"),
         (FamilyExpiryMoves, "tidak boleh bergeser saat rotasi"),
+        (StoreForeignFamily, "store ke family milik user lain"),
+        (StoreOverwritesToken, "store dengan token yang sudah ada"),
         (FindHidesUsed, "mengembalikan None"),
         (RevokeAllHitsEveryone, "revoke_all_for_user tidak boleh mengenai user lain"),
         (MfaInsertOverwrites, "insert: id yang sudah ada harus error"),

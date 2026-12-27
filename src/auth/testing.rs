@@ -204,7 +204,7 @@ pub async fn user_repository(users: Arc<dyn UserRepository>, tokens: Arc<dyn Tok
         "create_with_identity",
         c.users.create_with_identity(&c.mail("bystander"), "B", ISSUER, &c.subject("bystander")).await,
     );
-    assert!(ok("reset_password", c.users.reset_password(bystander.id, "", &phc("B")).await), "reset_password: akun SSO tanpa password (expected_hash kosong) harus bisa membuat password");
+    assert!(ok("reset_password", c.users.reset_password(bystander.id, &bystander.email, "", &phc("B")).await), "reset_password: akun SSO tanpa password (expected_hash kosong) harus bisa membuat password");
     c.session(bystander.id, "bystander").await;
 
     registration(&c).await;
@@ -280,7 +280,7 @@ async fn sso_accounts(c: &Ctx) {
     assert!(c.get(a.id).await.password_hash.is_empty(), "link_identity harus mengosongkan password_hash");
     c.assert_revoked("taut-1", "link_identity harus mencabut semua sesi").await;
 
-    assert!(ok("reset_password", c.users.reset_password(a.id, "", &phc("2")).await), "reset_password: akun SSO-only harus bisa membuat password lagi");
+    assert!(ok("reset_password", c.users.reset_password(a.id, &a.email, "", &phc("2")).await), "reset_password: akun SSO-only harus bisa membuat password lagi");
     assert_eq!(c.identity(ISSUER, "taut").await, Some(a.id), "reset_password tidak boleh melepas identitas SSO");
     c.session(a.id, "taut-2").await;
     assert!(c.users.link_identity(a.id, &a.email, ISSUER, &c.subject("taut-lain")).await.is_err(), "link_identity: UNIQUE(user_id, issuer) dilanggar");
@@ -335,7 +335,7 @@ async fn passwords(c: &Ctx) {
     for wrong in [phc("salah"), String::new(), phc("1").to_uppercase()] {
         let rule = "expected_hash yang tidak cocok harus false tanpa perubahan";
         assert!(!ok("change_password", c.users.change_password(u.id, &wrong, &phc("x")).await), "change_password: {rule}");
-        assert!(!ok("reset_password", c.users.reset_password(u.id, &wrong, &phc("x")).await), "reset_password: {rule}");
+        assert!(!ok("reset_password", c.users.reset_password(u.id, &u.email, &wrong, &phc("x")).await), "reset_password: {rule}");
         assert!(!ok("replace_password_hash", c.users.replace_password_hash(u.id, &wrong, &phc("x")).await), "replace_password_hash: {rule}");
         c.assert_password(u.id, &phc("1"), false, rule).await;
         c.assert_alive("sandi-1", rule).await;
@@ -352,7 +352,11 @@ async fn passwords(c: &Ctx) {
     c.assert_revoked("sandi-2", "change_password harus mencabut SEMUA sesi").await;
 
     c.session(u.id, "sandi-3").await;
-    assert!(ok("reset_password", c.users.reset_password(u.id, &phc("3"), &phc("4")).await), "reset_password harus true bila expected_hash cocok");
+    let rule = "reset_password: expected_email yang tidak cocok harus false tanpa perubahan";
+    assert!(!ok("reset_password", c.users.reset_password(u.id, &c.mail("sandi-lama"), &phc("3"), &phc("x")).await), "{rule}");
+    c.assert_password(u.id, &phc("3"), false, rule).await;
+    c.assert_alive("sandi-3", rule).await;
+    assert!(ok("reset_password", c.users.reset_password(u.id, &u.email, &phc("3"), &phc("4")).await), "reset_password harus true bila semua syarat cocok");
     c.assert_password(u.id, &phc("4"), true, "reset_password harus memverifikasi email").await;
     c.assert_revoked("sandi-3", "reset_password harus mencabut semua sesi").await;
 }
@@ -361,7 +365,7 @@ async fn email_change(c: &Ctx) {
     let u = c.user("email", &phc("1")).await;
     ok("link_identity", c.users.link_identity(u.id, &u.email, ISSUER, &c.subject("email")).await);
     ok("link_identity", c.users.link_identity(u.id, &u.email, OTHER_ISSUER, &c.subject("email")).await);
-    assert!(ok("reset_password", c.users.reset_password(u.id, "", &phc("2")).await));
+    assert!(ok("reset_password", c.users.reset_password(u.id, &u.email, "", &phc("2")).await));
     c.session(u.id, "email-1").await;
     let (old, new) = (c.mail("email"), c.mail("email-baru"));
 
@@ -396,7 +400,7 @@ async fn email_change(c: &Ctx) {
 
 async fn offboarding(c: &Ctx) {
     let u = ok("create_with_identity", c.users.create_with_identity(&c.mail("keluar"), "K", ISSUER, &c.subject("keluar")).await);
-    assert!(ok("reset_password", c.users.reset_password(u.id, "", &phc("1")).await));
+    assert!(ok("reset_password", c.users.reset_password(u.id, &u.email, "", &phc("1")).await));
     let pending = c.user("keluar-pending", &phc("1")).await;
     c.session(u.id, "keluar").await;
 
@@ -419,12 +423,19 @@ async fn offboarding(c: &Ctx) {
     assert!(c.users.create(&u.email, "K", &phc("2")).await.is_err(), "{rule}: email-nya bisa didaftarkan lagi");
 
     let rule = "akun nonaktif harus ditolak (false) tanpa perubahan";
-    assert!(!ok("reset_password", c.users.reset_password(u.id, "", &phc("x")).await), "reset_password: {rule}");
+    assert!(!ok("reset_password", c.users.reset_password(u.id, &u.email, "", &phc("x")).await), "reset_password: {rule}");
     assert!(!ok("change_password", c.users.change_password(u.id, "", &phc("x")).await), "change_password: {rule}");
     assert!(!ok("replace_password_hash", c.users.replace_password_hash(u.id, "", &phc("x")).await), "replace_password_hash: {rule}");
     assert!(!ok("change_email", c.users.change_email(u.id, &u.email, "", &c.mail("keluar-baru")).await), "change_email: {rule}");
     assert!(!ok("verify_email_with_password", c.users.verify_email_with_password(pending.id, &phc("x")).await), "verify_email_with_password: {rule}");
     assert!(c.get(u.id).await.password_hash.is_empty(), "{rule}");
+
+    let rule = "akun nonaktif harus error tanpa perubahan";
+    assert!(c.users.link_identity(u.id, &u.email, OTHER_ISSUER, &c.subject("keluar-taut")).await.is_err(), "link_identity: {rule}");
+    assert_eq!(c.identity(OTHER_ISSUER, "keluar-taut").await, None, "link_identity: {rule}");
+    assert!(c.users.claim_unverified_with_identity(pending.id, ISSUER, &c.subject("keluar-klaim")).await.is_err(), "claim_unverified_with_identity: {rule}");
+    assert_eq!(c.identity(ISSUER, "keluar-klaim").await, None, "claim_unverified_with_identity: {rule}");
+    assert!(!c.get(pending.id).await.email_verified, "claim_unverified_with_identity: {rule}");
 }
 
 /// Aturan "hanya jika" dan UNIQUE harus tetap berlaku saat dipanggil bersamaan.
@@ -446,10 +457,10 @@ async fn races(c: &Ctx) {
         });
         one_winner("verify_email_with_password (token verifikasi sekali pakai)", &race(calls.collect()).await, |v| *v);
 
-        let hash = c.get(id).await.password_hash;
+        let AuthUser { email, password_hash: hash, .. } = c.get(id).await;
         let calls = (0..CALLERS).map(|i| {
-            let (users, hash) = (c.users.clone(), hash.clone());
-            async move { users.reset_password(id, &hash, &phc(&format!("r{i}"))).await }
+            let (users, email, hash) = (c.users.clone(), email.clone(), hash.clone());
+            async move { users.reset_password(id, &email, &hash, &phc(&format!("r{i}"))).await }
         });
         one_winner("reset_password dengan expected_hash yang sama", &race(calls.collect()).await, |v| *v);
 
@@ -507,6 +518,15 @@ pub async fn token_store(users: Arc<dyn UserRepository>, tokens: Arc<dyn TokenSt
         assert!(close(got, fam_exp), "store: family_expires_at ditentukan token pertama dan tidak boleh bergeser saat rotasi");
     }
     assert!(ok("find", t.find(&c.token("tidak-ada")).await).is_none(), "find: token yang tidak ada harus None");
+
+    let rule = "store ke family milik user lain harus error tanpa perubahan";
+    assert!(t.store(other, &c.family("s"), fam_exp, &c.token("asing"), exp).await.is_err(), "{rule}");
+    assert!(ok("find", t.find(&c.token("asing")).await).is_none(), "{rule}");
+    assert!(ok("is_family_active", t.is_family_active(&c.family("s"), uid).await), "{rule}");
+    let rule = "store dengan token yang sudah ada harus error, bukan menimpa";
+    assert!(t.store(other, &c.family("kembar"), fam_exp, &c.token("s"), exp).await.is_err(), "{rule}");
+    let kept = some("find", t.find(&c.token("s")).await);
+    assert_eq!((kept.user_id, &kept.family_id), (uid, &c.family("s")), "{rule}");
 
     // family yang tidak dikenal dan yang kedaluwarsa
     let unknown = c.family("tidak-ada");

@@ -76,7 +76,8 @@ pub enum SsoOutcome {
     Existing,
     /// Akun baru dibuat (`auto_provision`).
     Provisioned,
-    /// Identitas ditautkan ke akun terverifikasi; password lama dan semua sesi dihapus.
+    /// Identitas ditautkan ke akun terverifikasi; password lama dan semua sesi dihapus. Bila `login`
+    /// bernilai `MfaRequired`, semua itu baru terjadi setelah `complete_mfa` berhasil.
     Linked,
     /// Akun yang emailnya BELUM terverifikasi diambil alih pemilik email. Pembuatnya bisa orang
     /// lain: konsumen WAJIB membersihkan data aplikasi milik `user_id` yang dibuat sebelum ini

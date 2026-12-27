@@ -12,6 +12,8 @@ struct Factors {
     /// baris yang "commit" tepat sebelum insert berikutnya
     before_insert: Mutex<Option<MfaRecord>>,
     rows: Mutex<Vec<MfaRecord>>,
+    /// baris yang "commit" setelah `list` dipanggil sebanyak n kali lagi
+    after_lists: Mutex<Option<(u32, Vec<MfaRecord>)>>,
     down: std::sync::atomic::AtomicBool,
 }
 
@@ -22,6 +24,15 @@ impl MfaStore for Factors {
             return Err(ArgusErr::operation_ori("database mati"));
         }
         let rows = self.rows.lock().unwrap().iter().filter(|r| r.user_id == user_id).cloned().collect();
+        let mut after = self.after_lists.lock().unwrap().take();
+        match &mut after {
+            Some((1, new)) => self.rows.lock().unwrap().append(new),
+            Some((n, _)) => {
+                *n -= 1;
+                *self.after_lists.lock().unwrap() = after;
+            }
+            None => {}
+        }
         tokio::task::yield_now().await;
         Ok(rows)
     }
@@ -55,6 +66,10 @@ impl MfaStore for Factors {
     }
     async fn remove_all(&self, user_id: i64) -> Result<(), ArgusErr> {
         self.rows.lock().unwrap().retain(|r| r.user_id != user_id);
+        // jendela race: pendaftaran bisa menyimpan faktornya sebelum sesi dicabut
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         Ok(())
     }
 }
@@ -943,4 +958,243 @@ async fn reset_after_a_long_lock_recommends_mfa_only_when_missing() {
     assert!(!reset("another-long-password-3", false).await, "kuncinya sudah terbuka");
     store.insert(MfaRecord { id: "t".into(), user_id: 1, kind: MfaKind::Totp, name: "x".into(), data: "{}".into(), created_at: Timestamp::now() }).await.unwrap();
     assert!(!reset("another-long-password-4", true).await, "sudah memakai MFA");
+}
+
+/// Perubahan faktor yang "commit" tepat sebelum sesi berikutnya tersimpan, jadi pencabutan sesinya
+/// sudah lewat.
+fn revoke_before_session(a: &Auth, store: &Arc<Factors>, change: fn(&mut Vec<MfaRecord>)) {
+    let store = store.clone();
+    *a.tokens.before_store.lock().unwrap() = Some(Box::new(move || change(&mut store.rows.lock().unwrap())));
+}
+
+fn live_sessions(a: &Auth) -> usize {
+    let dead = a.tokens.tombstones.lock().unwrap().clone();
+    a.tokens.tokens.lock().unwrap().values().filter(|t| !t.revoked && !dead.contains(&t.family_id)).count()
+}
+
+fn drop_factors(rows: &mut Vec<MfaRecord>) {
+    rows.clear();
+}
+
+/// Faktor lain tetap ada, jadi user masih memakai MFA.
+fn swap_factor(rows: &mut Vec<MfaRecord>) {
+    rows.iter_mut().filter(|r| r.kind != MfaKind::RecoveryCode).for_each(|r| r.id = "lain".into());
+}
+
+fn renew_codes(rows: &mut Vec<MfaRecord>) {
+    rows.iter_mut().filter(|r| r.kind == MfaKind::RecoveryCode).for_each(|r| r.data = r#"["baru"]"#.into());
+}
+
+#[tokio::test]
+async fn login_with_a_factor_revoked_meanwhile_gets_no_session() {
+    for change in [drop_factors as fn(&mut Vec<MfaRecord>), swap_factor] {
+        let (a, store, mut t) = setup().await;
+        let (secret, _) = enroll_totp(&a, &store, &mut t).await;
+        a.revoke_all_sessions(1).await.unwrap();
+        let c = challenge(&a).await;
+        revoke_before_session(&a, &store, change);
+        assert_eq!(code(a.complete_mfa(&totp(&c.token, &totp_code(&secret))).await), 401);
+        assert_eq!(live_sessions(&a), 0);
+    }
+    for change in [drop_factors as fn(&mut Vec<MfaRecord>), renew_codes] {
+        let (a, store, mut t) = setup().await;
+        let (_, codes) = enroll_totp(&a, &store, &mut t).await;
+        a.revoke_all_sessions(1).await.unwrap();
+        let c = challenge(&a).await;
+        revoke_before_session(&a, &store, change);
+        assert_eq!(code(a.complete_mfa(&recovery(&c.token, &codes[0])).await), 401);
+        assert_eq!(live_sessions(&a), 0);
+    }
+}
+
+#[tokio::test]
+async fn passkey_revoked_meanwhile_gets_no_session() {
+    let (a, store, t) = setup().await;
+    let mut device = Device::new();
+    let e = a.begin_passkey_enrollment(&t.access_token, PW, Some(&a.email_proof(&t.access_token).await)).await.unwrap();
+    let cred = device.create(ORIGIN, &e.options);
+    a.finish_passkey_enrollment(&t.access_token, &e.token, &cred, "Laptop").await.unwrap();
+    a.revoke_all_sessions(1).await.unwrap();
+    let c = challenge(&a).await;
+    revoke_before_session(&a, &store, swap_factor);
+    assert_eq!(code(a.complete_mfa(&device.get(ORIGIN, &c)).await), 401);
+    assert_eq!(live_sessions(&a), 0);
+}
+
+#[tokio::test]
+async fn sessions_after_confirmation_also_need_a_live_factor() {
+    // ganti password dan ganti kode pemulihan sama-sama memberi sesi baru
+    for renew in [false, true] {
+        let (a, store, mut t) = setup().await;
+        let (secret, _) = enroll_totp(&a, &store, &mut t).await;
+        let c = a.mfa_challenge(&t.access_token).await.unwrap().unwrap();
+        let proof = totp(&c.token, &totp_code(&secret));
+        revoke_before_session(&a, &store, swap_factor);
+        let got = if renew {
+            code(a.regenerate_recovery_codes(&t.access_token, PW, Some(&proof)).await)
+        } else {
+            code(a.change_password(&t.access_token, PW, "another-long-password", Some(&proof)).await)
+        };
+        assert_eq!((got, live_sessions(&a)), (401, 0), "renew={renew}");
+    }
+}
+
+#[tokio::test]
+async fn a_recovery_code_still_manages_factors() {
+    let (a, store, mut t) = setup().await;
+    let (_, codes) = enroll_totp(&a, &store, &mut t).await;
+    let c = a.mfa_challenge(&t.access_token).await.unwrap().unwrap();
+    let renewed = a.regenerate_recovery_codes(&t.access_token, PW, Some(&recovery(&c.token, &codes[0]))).await.unwrap();
+    let at = renewed.session.access_token;
+    let c = a.mfa_challenge(&at).await.unwrap().unwrap();
+    let id = a.mfa_status(1).await.unwrap().factors[0].id.clone();
+    let last = a.remove_mfa_factor(&at, PW, Some(&recovery(&c.token, &renewed.recovery_codes[0])), &id).await.unwrap();
+    assert!(a.refresh(&last.refresh_token).await.is_ok());
+    assert!(store.rows.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admin_reset_mfa_wins_against_an_enrollment_in_progress() {
+    // setiap `delay` menggeser reset ke titik tunggu lain di dalam pendaftaran
+    let runs: Vec<_> = (0..48)
+        .map(|delay| {
+            tokio::spawn(async move {
+                let (a, store, mut t) = setup().await;
+                let first = delay % 2 == 0;
+                let proof = if first {
+                    a.email_proof(&t.access_token).await
+                } else {
+                    let (secret, _) = enroll_totp(&a, &store, &mut t).await;
+                    let c = a.mfa_challenge(&t.access_token).await.unwrap().unwrap();
+                    totp(&c.token, &totp_code(&secret))
+                };
+                let e = a.begin_totp_enrollment(&t.access_token, PW, Some(&proof)).await.unwrap();
+                let now = totp_code(&e.secret);
+                let reset = async {
+                    for _ in 0..delay / 2 {
+                        tokio::task::yield_now().await;
+                    }
+                    a.reset_mfa(1).await.unwrap();
+                };
+                let (done, ()) = tokio::join!(a.finish_totp_enrollment(&t.access_token, &e.token, &now, "Pencuri"), reset);
+                settle().await;
+                let left = a.mfa_status(1).await.unwrap().factors.len();
+                (delay, left, live_sessions(&a), done.is_ok())
+            })
+        })
+        .collect();
+    let mut finished = 0;
+    for r in runs {
+        let (delay, left, live, done) = r.await.unwrap();
+        assert_eq!((left, live), (0, 0), "delay={delay}");
+        finished += done as u32;
+    }
+    assert!(finished > 0 && finished < 48, "jendela balapannya tidak tercakup: {finished}");
+}
+
+#[tokio::test]
+async fn sso_changes_nothing_until_mfa_is_proven() {
+    let (a, store, mut t) = setup().await;
+    let (secret, _) = enroll_totp(&a, &store, &mut t).await;
+    let hash = a.users.users.lock().unwrap()[0].password_hash.clone();
+    let start = async || {
+        let l = a.sso_login(idp(MAIL, true, "g-1")).await.unwrap();
+        assert_eq!(l.outcome, SsoOutcome::Linked);
+        let LoginOutcome::MfaRequired(c) = l.login else { panic!("MFA dilewati") };
+        c
+    };
+    let (c, second) = (start().await, start().await);
+    assert_eq!(code(a.complete_mfa(&totp(&c.token, &wrong(&totp_code(&secret)))).await), 401);
+    assert_eq!(a.users.users.lock().unwrap()[0].password_hash, hash, "password tidak terhapus");
+    assert!(a.users.identities.lock().unwrap().is_empty(), "identitas belum tertaut");
+    assert!(a.verify_token_strict(&t.access_token).await.is_ok(), "sesi pemilik tetap hidup");
+
+    let done = a.complete_mfa(&totp(&c.token, &totp_code(&secret))).await.unwrap();
+    assert!(a.users.users.lock().unwrap()[0].password_hash.is_empty());
+    assert_eq!(a.users.find_by_identity("https://idp.test", "g-1").await.unwrap().unwrap().id, 1);
+    assert_eq!(code(a.verify_token_strict(&t.access_token).await), 401, "sesi lama dicabut saat tertaut");
+    assert!(a.refresh(&done.refresh_token).await.is_ok());
+    // password sudah berganti sejak challenge kedua dibuat
+    next_step(&store);
+    assert_eq!(code(a.complete_mfa(&totp(&second.token, &totp_code(&secret))).await), 401);
+    assert_eq!(a.sso_login(idp(MAIL, true, "g-1")).await.unwrap().outcome, SsoOutcome::Existing);
+}
+
+#[tokio::test]
+async fn pending_sso_links_on_a_passwordless_account_can_both_finish() {
+    let (a, store, mut t) = setup().await;
+    let (secret, _) = enroll_totp(&a, &store, &mut t).await;
+    a.users.users.lock().unwrap()[0].password_hash.clear();
+    let mut pending = Vec::new();
+    for _ in 0..2 {
+        let LoginOutcome::MfaRequired(c) = a.sso_login(idp(MAIL, true, "g-1")).await.unwrap().login else { panic!() };
+        pending.push(c);
+    }
+    for c in pending {
+        next_step(&store);
+        a.complete_mfa(&totp(&c.token, &totp_code(&secret))).await.unwrap();
+    }
+    assert_eq!(a.users.identities.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_first_factor_saved_during_confirmation_is_not_touched_without_proof() {
+    for remove in [false, true] {
+        let (a, store, t) = setup().await;
+        let row = |id: &str, kind, data: &str| MfaRecord { id: id.into(), user_id: 1, kind, name: "x".into(), data: data.into(), created_at: Timestamp::now() };
+        let rows = vec![row("totp_owner", MfaKind::Totp, "{}"), row("recovery_1", MfaKind::RecoveryCode, r#"["milik-pemilik"]"#)];
+        *store.after_lists.lock().unwrap() = Some((1, rows));
+        let got = if remove {
+            code(a.remove_mfa_factor(&t.access_token, PW, None, "totp_owner").await)
+        } else {
+            code(a.regenerate_recovery_codes(&t.access_token, PW, None).await)
+        };
+        assert_eq!(got, 401, "remove={remove}");
+        let rows = store.rows.lock().unwrap();
+        assert!(rows.len() == 2 && rows[1].data == r#"["milik-pemilik"]"#, "remove={remove}");
+        assert_eq!(live_sessions(&a), 1, "sesi tidak ikut dicabut");
+    }
+}
+
+#[tokio::test]
+async fn failed_revocation_keeps_the_old_recovery_codes() {
+    let (a, store, mut t) = setup().await;
+    let (secret, codes) = enroll_totp(&a, &store, &mut t).await;
+    let c = a.mfa_challenge(&t.access_token).await.unwrap().unwrap();
+    let set = |down| a.tokens.revoke_fails.store(down, std::sync::atomic::Ordering::SeqCst);
+    set(true);
+    assert!(a.regenerate_recovery_codes(&t.access_token, PW, Some(&totp(&c.token, &totp_code(&secret)))).await.is_err());
+    set(false);
+    let c = challenge(&a).await;
+    a.complete_mfa(&recovery(&c.token, &codes[0])).await.unwrap();
+}
+
+#[tokio::test]
+async fn email_proof_works_once_for_any_purpose() {
+    let (a, _, t) = setup().await;
+    let at = &t.access_token;
+    let proof = a.email_proof(at).await;
+    assert!(a.request_email_change(at, PW, "new@x.io", Some(&proof)).await.unwrap().is_some());
+    assert_eq!(code(a.request_email_change(at, PW, "other@x.io", Some(&proof)).await), 401);
+    assert_eq!(code(a.begin_totp_enrollment(at, PW, Some(&proof)).await), 401);
+
+    let proof = a.email_proof(at).await;
+    let (x, y) = tokio::join!(a.begin_totp_enrollment(at, PW, Some(&proof)), a.begin_passkey_enrollment(at, PW, Some(&proof)));
+    assert!(x.is_ok() ^ y.is_ok(), "paralel pun hanya satu");
+}
+
+#[tokio::test]
+async fn passkeys_and_recovery_codes_survive_a_key_change() {
+    let (mut a, store, t) = setup().await;
+    let mut device = Device::new();
+    let e = a.begin_passkey_enrollment(&t.access_token, PW, Some(&a.email_proof(&t.access_token).await)).await.unwrap();
+    let cred = device.create(ORIGIN, &e.options);
+    let codes = a.finish_passkey_enrollment(&t.access_token, &e.token, &cred, "Laptop").await.unwrap().recovery_codes;
+    // key lama langsung dilepas, tanpa masa transisi
+    let new_key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8; 32]);
+    a.mfa = Some(MfaConfig::new(store, "Argus Test", &new_key).unwrap().with_passkeys("x.io", &[ORIGIN]).unwrap());
+    let c = challenge(&a).await;
+    a.complete_mfa(&device.get(ORIGIN, &c)).await.unwrap();
+    let c = challenge(&a).await;
+    a.complete_mfa(&recovery(&c.token, &codes[0])).await.unwrap();
 }

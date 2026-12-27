@@ -80,9 +80,18 @@ pub struct RateLimits {
     /// Untuk login hanya menghitung kelebihan dari `login_daily`; untuk konfirmasi ulang dan kode
     /// TOTP semua percobaan dihitung (batas 100 kegagalan di NIST SP 800-63B-4).
     pub login_total: Limit,
-    /// Jeda antar email ke satu alamat. Default 1 per menit.
+    /// Email verifikasi ke satu alamat tanpa `+tag`, per `AuthConfig::email_verification_ttl`.
+    /// Default 2, jadi paling banyak 48 sehari dengan masa berlaku 1 jam.
+    ///
+    /// Jendelanya sengaja tidak bisa diatur sendiri: orang lain selalu bisa menghabiskan jatah ini,
+    /// dan itu hanya aman selama tautan yang terkirim masih berlaku sampai jatahnya terbuka lagi.
+    /// Untuk mengurangi email, panjangkan masa berlaku tokennya atau turunkan angka ini.
+    pub email_verification_max: u32,
+    /// Jeda antar email ke alamat alias (`a+1@`, atau Gmail bertitik), dihitung per kotak masuk, dan
+    /// antar email ganti alamat. Default 1 per menit.
     pub email: Limit,
-    /// Batas harian email ke satu alamat. Default 5 per hari.
+    /// Batas harian untuk email di atas, dan untuk pemberitahuan "alamat ini sudah terdaftar".
+    /// Default 5 per hari.
     pub email_daily: Limit,
     /// Email reset password dan bukti pemilik, terpisah dari `email` dan `email_daily`: kalau
     /// digabung, orang lain bisa menghabiskannya lewat registrasi dan mengunci pemilik akun.
@@ -103,6 +112,7 @@ impl RateLimits {
             login: Limit::new(10, MINUTE.saturating_mul(15)),
             login_daily: Limit::new(10, DAY),
             login_total: Limit::new(100, YEAR),
+            email_verification_max: 2,
             email: Limit::new(1, MINUTE),
             email_daily: Limit::new(5, DAY),
             email_recovery: Limit::new(3, PASSWORD_RESET_TTL),
@@ -159,6 +169,9 @@ impl RateLimits {
             if l.max == 0 || l.window < SECOND {
                 return Err(ArgusErr::operation_ori(format!("RateLimits.{name} needs max > 0 and window >= 1 second")));
             }
+        }
+        if self.email_verification_max == 0 {
+            return Err(ArgusErr::operation_ori("RateLimits.email_verification_max must be > 0"));
         }
         // Batas panjang hanya berarti bila jendelanya memang lebih panjang.
         if self.login.window > self.login_daily.window

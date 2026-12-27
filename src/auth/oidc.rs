@@ -27,7 +27,7 @@ type Client = CoreClient<
     EndpointMaybeSet,
 >;
 
-const METADATA_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+pub(super) const METADATA_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// Setelah ini metadata lama ditolak: key yang sudah dicabut IdP tidak boleh diterima selamanya.
 const METADATA_MAX_STALE: Duration = Duration::from_secs(24 * 60 * 60);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -160,9 +160,12 @@ impl OidcClient {
 
     /// Mengembalikan `(authorization_url, session)`. Konsumen wajib menyimpan `session`
     /// dan memberikannya kembali saat callback.
-    pub fn authorization_url(&self) -> (String, OidcSession) {
+    ///
+    /// Metadata diperbarui di sini juga: bila alamat login IdP pindah, tidak ada callback yang akan
+    /// memicu pembaruannya.
+    pub async fn authorization_url(&self) -> Result<(String, OidcSession), ArgusErr> {
+        let client = self.fresh_client().await?;
         let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let (client, _) = self.client();
         let (url, csrf, nonce) = client
             .authorize_url(
                 CoreAuthenticationFlow::AuthorizationCode,
@@ -175,14 +178,14 @@ impl OidcClient {
             .set_pkce_challenge(challenge)
             .url();
 
-        (
+        Ok((
             url.to_string(),
             OidcSession {
                 csrf_state: csrf.secret().to_owned(),
                 nonce: nonce.secret().to_owned(),
                 pkce_verifier: verifier.secret().to_owned(),
             },
-        )
+        ))
     }
 
     /// Tukar authorization code dengan identitas terverifikasi.
@@ -379,6 +382,21 @@ mod tests {
         state.down.store(false, SeqCst);
         let before = c.client().1;
         assert!(c.fresh_client().await.is_ok() && c.client().1 > before);
+    }
+
+    #[tokio::test]
+    async fn starting_a_login_also_refreshes_old_metadata() {
+        let (state, config) = idp("").await;
+        let mut c = OidcClient::new(&config).await.unwrap();
+        c.authorization_url().await.unwrap();
+        assert_eq!(state.discoveries.load(SeqCst), 1, "masih segar");
+        c.max_age = Duration::ZERO;
+        c.authorization_url().await.unwrap();
+        assert_eq!(state.discoveries.load(SeqCst), 2);
+        state.down.store(true, SeqCst);
+        assert!(c.authorization_url().await.is_ok(), "gangguan sesaat");
+        c.max_stale = Duration::ZERO;
+        assert!(c.authorization_url().await.is_err(), "terlalu lama");
     }
 
     #[tokio::test]

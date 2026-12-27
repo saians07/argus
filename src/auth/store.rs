@@ -24,6 +24,9 @@ use crate::errors::error::ArgusErr;
 pub trait TokenStore: Send + Sync + 'static {
     /// Simpan token. Membuat family (dengan `family_expires_at`) bila belum ada; bila sudah ada,
     /// `family_expires_at` milik family tidak berubah.
+    ///
+    /// Error tanpa perubahan bila family itu milik user lain, atau bila `token` sudah ada: menimpanya
+    /// menghapus jejak pemakaian ulang.
     async fn store(
         &self,
         user_id: i64,
@@ -47,7 +50,8 @@ pub trait TokenStore: Send + Sync + 'static {
     /// token yang tersimpan tepat saat pencabutan berjalan tetap bisa dipakai setelah pencabutan commit.
     async fn consume(&self, token: &str) -> Result<Option<StoredToken>, ArgusErr>;
 
-    /// Cabut seluruh token dalam satu family dan catat tombstone family.
+    /// Cabut seluruh token dalam satu family dan catat tombstone family. Family yang belum pernah
+    /// disimpan boleh diabaikan: Argus baru memberikan id-nya ke klien setelah `store`.
     async fn revoke_family(&self, family_id: &str) -> Result<(), ArgusErr>;
 
     /// Cabut seluruh family milik user (semua sesi), beserta tombstone-nya.
