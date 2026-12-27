@@ -265,11 +265,15 @@ async fn sso_accounts(c: &Ctx) {
     let a = c.user("taut", &phc("1")).await;
     c.session(a.id, "taut-1").await;
     let rule = "link_identity yang gagal tidak boleh mengubah apa pun";
-    assert!(c.users.link_identity(a.id, ISSUER, &c.subject("sso")).await.is_err(), "link_identity: UNIQUE(issuer, subject) dilanggar");
+    assert!(c.users.link_identity(a.id, &a.email, ISSUER, &c.subject("sso")).await.is_err(), "link_identity: UNIQUE(issuer, subject) dilanggar");
     c.assert_password(a.id, &phc("1"), false, rule).await;
     c.assert_alive("taut-1", rule).await;
 
-    ok("link_identity", c.users.link_identity(a.id, ISSUER, &c.subject("taut")).await);
+    assert!(c.users.link_identity(a.id, &c.mail("lama"), ISSUER, &c.subject("taut")).await.is_err(), "link_identity: expected_email yang tidak cocok harus error");
+    c.assert_password(a.id, &phc("1"), false, rule).await;
+    c.assert_alive("taut-1", rule).await;
+
+    ok("link_identity", c.users.link_identity(a.id, &a.email, ISSUER, &c.subject("taut")).await);
     assert_eq!(c.identity(ISSUER, "taut").await, Some(a.id), "link_identity: identitas tidak tersimpan");
     assert!(c.get(a.id).await.password_hash.is_empty(), "link_identity harus mengosongkan password_hash");
     c.assert_revoked("taut-1", "link_identity harus mencabut semua sesi").await;
@@ -277,11 +281,11 @@ async fn sso_accounts(c: &Ctx) {
     assert!(ok("reset_password", c.users.reset_password(a.id, "", &phc("2")).await), "reset_password: akun SSO-only harus bisa membuat password lagi");
     assert_eq!(c.identity(ISSUER, "taut").await, Some(a.id), "reset_password tidak boleh melepas identitas SSO");
     c.session(a.id, "taut-2").await;
-    assert!(c.users.link_identity(a.id, ISSUER, &c.subject("taut-lain")).await.is_err(), "link_identity: UNIQUE(user_id, issuer) dilanggar");
+    assert!(c.users.link_identity(a.id, &a.email, ISSUER, &c.subject("taut-lain")).await.is_err(), "link_identity: UNIQUE(user_id, issuer) dilanggar");
     assert_eq!(c.identity(ISSUER, "taut-lain").await, None, "{rule}");
     c.assert_password(a.id, &phc("2"), true, rule).await;
     c.assert_alive("taut-2", rule).await;
-    ok("link_identity ke issuer kedua", c.users.link_identity(a.id, OTHER_ISSUER, &c.subject("taut")).await);
+    ok("link_identity ke issuer kedua", c.users.link_identity(a.id, &a.email, OTHER_ISSUER, &c.subject("taut")).await);
 }
 
 async fn email_verification(c: &Ctx) {
@@ -353,8 +357,8 @@ async fn passwords(c: &Ctx) {
 
 async fn email_change(c: &Ctx) {
     let u = c.user("email", &phc("1")).await;
-    ok("link_identity", c.users.link_identity(u.id, ISSUER, &c.subject("email")).await);
-    ok("link_identity", c.users.link_identity(u.id, OTHER_ISSUER, &c.subject("email")).await);
+    ok("link_identity", c.users.link_identity(u.id, &u.email, ISSUER, &c.subject("email")).await);
+    ok("link_identity", c.users.link_identity(u.id, &u.email, OTHER_ISSUER, &c.subject("email")).await);
     assert!(ok("reset_password", c.users.reset_password(u.id, "", &phc("2")).await));
     c.session(u.id, "email-1").await;
     let (old, new) = (c.mail("email"), c.mail("email-baru"));
@@ -456,16 +460,16 @@ async fn races(c: &Ctx) {
 
         let mut ids = Vec::new();
         for i in 0..CALLERS {
-            ids.push(c.user(&name(&format!("taut{i}")), &phc("1")).await.id);
+            ids.push(c.user(&name(&format!("taut{i}")), &phc("1")).await);
         }
         let subject = c.subject(&name("taut"));
-        let calls = ids.iter().map(|&id| {
-            let (users, subject) = (c.users.clone(), subject.clone());
-            async move { users.link_identity(id, ISSUER, &subject).await }
+        let calls = ids.iter().map(|u| {
+            let (users, u, subject) = (c.users.clone(), u.clone(), subject.clone());
+            async move { users.link_identity(u.id, &u.email, ISSUER, &subject).await }
         });
         one_winner("link_identity dengan identitas yang sama", &race(calls.collect()).await, |_| true);
         let winner = c.identity(ISSUER, &name("taut")).await;
-        for id in ids {
+        for AuthUser { id, .. } in ids {
             let wiped = c.get(id).await.password_hash.is_empty();
             assert_eq!(wiped, winner == Some(id), "link_identity yang kalah balapan tidak boleh mengosongkan password");
         }

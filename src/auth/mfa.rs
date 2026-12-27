@@ -18,7 +18,7 @@ use webauthn_rs::prelude::{
 };
 
 use super::{
-    authenticator::{ArgusAuth, limit_key, random_string, security_event, sha256_hex},
+    authenticator::{ArgusAuth, credential_fingerprint, limit_key, random_string, security_event, sha256_hex, uninterrupted},
     models::{AuthUser, Claims, TokenPair},
     rate_limit::{MFA_USED_SCOPE, YEAR},
     repository::UserRepository,
@@ -214,7 +214,8 @@ struct Sealed<T> {
 #[derive(Serialize, Deserialize)]
 struct ChallengeBody {
     user_id: i64,
-    /// Sidik jari password: ganti/reset password mematikan challenge yang beredar.
+    /// Sidik jari password dan email: perubahan salah satunya mematikan challenge yang beredar,
+    /// termasuk yang didapat lewat SSO pemegang email lama.
     pwf: String,
     passkey: Option<PasskeyAuthentication>,
 }
@@ -403,7 +404,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         if recovery_record(&records).is_some_and(|r| r.data != "[]") {
             methods.push(MfaKind::RecoveryCode);
         }
-        let body = ChallengeBody { user_id: user.id, pwf: sha256_hex(&user.password_hash), passkey: state };
+        let body = ChallengeBody { user_id: user.id, pwf: credential_fingerprint(user), passkey: state };
         Ok(Some(MfaChallenge {
             token: m.seal(&self.purpose(purpose), body)?,
             methods,
@@ -438,7 +439,7 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
     ) -> Result<(), ArgusErr> {
         let m = self.mfa()?;
         let Sealed { jti, body, .. } = opened;
-        if body.user_id != user.id || body.pwf != sha256_hex(&user.password_hash) {
+        if body.user_id != user.id || body.pwf != credential_fingerprint(user) {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
         // Dibaca ulang: faktor yang dihapus sejak challenge dibuat tidak boleh dipakai.
@@ -691,74 +692,34 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         }
         // Dicek lagi: beberapa pendaftaran bisa dimulai sebelum satu pun selesai.
         check_factor_count(&records)?;
-        store
-            .insert(MfaRecord { id: id.clone(), user_id: user.id, kind, name: name.to_owned(), data, created_at: Timestamp::now() })
-            .await?;
-        let (recovery_codes, session) = match self.activate_factor(claims, user, &id, first).await {
-            Ok(done) => done,
-            Err(e) => {
-                store.remove(user.id, &id).await?;
-                return Err(e);
+        let record = MfaRecord { id: id.clone(), user_id: user.id, kind, name: name.to_owned(), data, created_at: Timestamp::now() };
+        // Berhenti di tengah = MFA aktif tanpa kode pemulihan, dan sesi lama tetap hidup.
+        let recovery_codes = uninterrupted({
+            let (users, tokens, store) = (self.users.clone(), self.tokens.clone(), store.clone());
+            let (user, sid, id) = (user.clone(), claims.sid.clone(), id.clone());
+            async move {
+                store.insert(record).await?;
+                let done = activate_factor(&*users, &*tokens, &*store, &user, &sid, &id, first).await;
+                if done.is_err() {
+                    store.remove(user.id, &id).await?;
+                }
+                done
             }
+        })
+        .await?;
+        let session = if first {
+            match self.issue_tokens(user, None).await {
+                Ok(tokens) => Some(tokens),
+                Err(e) => {
+                    store.remove(user.id, &id).await?;
+                    return Err(e);
+                }
+            }
+        } else {
+            None
         };
         tracing::info!(target: "argus::security", event = "mfa_enrolled", user_id = user.id, kind = kind.as_str());
         Ok(MfaEnrolled { factor_id: id, recovery_codes, session })
-    }
-
-    /// Dijalankan SETELAH faktor tersimpan, supaya perubahan yang berjalan bersamaan pasti terlihat
-    /// oleh salah satu pihak. `Err` = faktor harus dihapus lagi.
-    async fn activate_factor(
-        &self,
-        claims: &Claims,
-        user: &AuthUser,
-        id: &str,
-        first: bool,
-    ) -> Result<(Vec<String>, Option<TokenPair>), ArgusErr> {
-        // Reset password, offboarding, dan pencabutan sesi yang berjalan bersamaan harus menang.
-        let current = self.users.find_by_id(user.id).await?;
-        if !current.is_some_and(|c| c.is_active && c.password_hash == user.password_hash)
-            || !self.tokens.is_family_active(&claims.sid).await?
-        {
-            return Err(ArgusErr::UNAUTHENTICATED);
-        }
-        if !first {
-            return Ok((Vec::new(), None));
-        }
-        // Dua "faktor pertama" sekaligus: salah satunya bisa milik pencuri, jadi yang melihat faktor
-        // lain mundur. Kode pemulihan dibuat sesudah ini agar hanya pemenangnya yang menulisnya.
-        let records = self.mfa()?.store.list(user.id).await?;
-        if records.iter().any(|r| r.kind != MfaKind::RecoveryCode && r.id != id) {
-            return Err(ArgusErr::UNAUTHENTICATED);
-        }
-        let codes = self.store_recovery_codes(user.id, &records).await?;
-        self.tokens.revoke_all_for_user(user.id).await?;
-        Ok((codes, Some(self.issue_tokens(user, None).await?)))
-    }
-
-    async fn store_recovery_codes(&self, user_id: i64, records: &[MfaRecord]) -> Result<Vec<String>, ArgusErr> {
-        let store = &self.mfa()?.store;
-        let codes: Vec<String> = (0..RECOVERY_CODES).map(|_| new_recovery_code()).collect();
-        let data = json_string(&codes.iter().map(|c| hash_recovery_code(c)).collect::<Vec<_>>())?;
-        match recovery_record(records) {
-            Some(old) => {
-                if !store.replace_data(&old.id, &old.data, &data).await? {
-                    return Err(ArgusErr::operation_ori("Recovery codes changed concurrently"));
-                }
-            }
-            None => {
-                store
-                    .insert(MfaRecord {
-                        id: format!("recovery_{user_id}"),
-                        user_id,
-                        kind: MfaKind::RecoveryCode,
-                        name: String::new(),
-                        data,
-                        created_at: Timestamp::now(),
-                    })
-                    .await?
-            }
-        }
-        Ok(codes)
     }
 
     /// Ganti semua kode pemulihan; kode lama langsung mati. 400 bila user tidak memakai MFA.
@@ -774,33 +735,48 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
             return Err(ArgusErr::BADREQUEST);
         }
         security_event("recovery_codes_regenerated", Some(user.id));
-        self.store_recovery_codes(user.id, &records).await
+        store_recovery_codes(&*self.mfa()?.store, user.id, &records).await
     }
 
     /// Hapus satu faktor. Menghapus faktor terakhir mematikan MFA dan kode pemulihannya.
     /// 404 bila faktornya bukan milik user ini. Beri tahu user lewat email.
+    ///
+    /// Semua sesi dicabut, karena faktor sering dihapus justru sesudah dicuri. Hasilnya sesi baru
+    /// untuk perangkat ini.
     pub async fn remove_mfa_factor(
         &self,
         access_token: &str,
         password: &str,
         mfa: Option<&MfaProof>,
         factor_id: &str,
-    ) -> Result<(), ArgusErr> {
-        let user = self.confirm(access_token, password, mfa).await?.user;
+    ) -> Result<TokenPair, ArgusErr> {
+        let Confirmed { user, with_mfa, .. } = self.confirm(access_token, password, mfa).await?;
         let store = &self.mfa()?.store;
         let records = store.list(user.id).await?;
         let known = records.iter().any(|r| r.id == factor_id && r.kind != MfaKind::RecoveryCode);
-        if !known || !store.remove(user.id, factor_id).await? {
+        if !known {
             return Err(ArgusErr::NOTFOUND);
         }
-        let left = store.list(user.id).await?;
-        if !has_factor(&left)
-            && let Some(r) = recovery_record(&left)
-        {
-            store.remove(user.id, &r.id).await?;
-        }
+        uninterrupted({
+            let (tokens, store, user_id, factor_id) = (self.tokens.clone(), store.clone(), user.id, factor_id.to_owned());
+            async move {
+                if !store.remove(user_id, &factor_id).await? {
+                    return Err(ArgusErr::NOTFOUND);
+                }
+                // Sebelum kode pemulihan: bila langkah berikutnya gagal, sesi pencuri sudah mati.
+                tokens.revoke_all_for_user(user_id).await?;
+                let left = store.list(user_id).await?;
+                if !has_factor(&left)
+                    && let Some(r) = recovery_record(&left)
+                {
+                    store.remove(user_id, &r.id).await?;
+                }
+                Ok(())
+            }
+        })
+        .await?;
         security_event("mfa_removed", Some(user.id));
-        Ok(())
+        if with_mfa { self.issue_tokens(&user, None).await } else { self.issue_without_mfa(&user).await }
     }
 
     /// Faktor yang terdaftar, untuk halaman pengaturan. Juga cara aplikasi mewajibkan MFA bagi peran
@@ -855,6 +831,62 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         security_event("user_offboarded", Some(user_id));
         Ok(())
     }
+}
+
+/// Dijalankan SETELAH faktor tersimpan, supaya perubahan yang berjalan bersamaan pasti terlihat oleh
+/// salah satu pihak. Untuk faktor pertama: buat kode pemulihan dan cabut semua sesi lama.
+/// `Err` = faktor harus dihapus lagi.
+async fn activate_factor(
+    users: &impl UserRepository,
+    tokens: &impl TokenStore,
+    store: &dyn MfaStore,
+    user: &AuthUser,
+    sid: &str,
+    id: &str,
+    first: bool,
+) -> Result<Vec<String>, ArgusErr> {
+    // Reset password, offboarding, dan pencabutan sesi yang berjalan bersamaan harus menang.
+    let current = users.find_by_id(user.id).await?;
+    if !current.is_some_and(|c| c.is_active && c.password_hash == user.password_hash) || !tokens.is_family_active(sid).await? {
+        return Err(ArgusErr::UNAUTHENTICATED);
+    }
+    if !first {
+        return Ok(Vec::new());
+    }
+    // Dua "faktor pertama" sekaligus: salah satunya bisa milik pencuri, jadi yang melihat faktor
+    // lain mundur. Kode pemulihan dibuat sesudah ini agar hanya pemenangnya yang menulisnya.
+    let records = store.list(user.id).await?;
+    if records.iter().any(|r| r.kind != MfaKind::RecoveryCode && r.id != id) {
+        return Err(ArgusErr::UNAUTHENTICATED);
+    }
+    let codes = store_recovery_codes(store, user.id, &records).await?;
+    tokens.revoke_all_for_user(user.id).await?;
+    Ok(codes)
+}
+
+async fn store_recovery_codes(store: &dyn MfaStore, user_id: i64, records: &[MfaRecord]) -> Result<Vec<String>, ArgusErr> {
+    let codes: Vec<String> = (0..RECOVERY_CODES).map(|_| new_recovery_code()).collect();
+    let data = json_string(&codes.iter().map(|c| hash_recovery_code(c)).collect::<Vec<_>>())?;
+    match recovery_record(records) {
+        Some(old) => {
+            if !store.replace_data(&old.id, &old.data, &data).await? {
+                return Err(ArgusErr::operation_ori("Recovery codes changed concurrently"));
+            }
+        }
+        None => {
+            store
+                .insert(MfaRecord {
+                    id: format!("recovery_{user_id}"),
+                    user_id,
+                    kind: MfaKind::RecoveryCode,
+                    name: String::new(),
+                    data,
+                    created_at: Timestamp::now(),
+                })
+                .await?
+        }
+    }
+    Ok(codes)
 }
 
 async fn check_totp(m: &MfaConfig, user: &AuthUser, records: &[MfaRecord], code: &str) -> Result<bool, ArgusErr> {

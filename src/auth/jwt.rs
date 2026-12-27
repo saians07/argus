@@ -11,11 +11,11 @@ use super::{
 use crate::errors::error::ArgusErr;
 
 pub(super) const MAX_ACCESS_TOKEN_TTL: Duration = Duration::from_secs(60 * 60);
-pub(super) const MAX_SESSION_LIFETIME: Duration = Duration::from_secs(365 * 24 * 60 * 60);
-pub(super) const MAX_EMAIL_VERIFICATION_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(super) const MAX_SESSION_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub(super) const MAX_EMAIL_VERIFICATION_TTL: Duration = Duration::from_secs(60 * 60);
 /// Masa berlaku token reset password: singkat karena token ini setara dengan mengambil alih akun.
 pub(super) const PASSWORD_RESET_TTL: Duration = Duration::from_secs(30 * 60);
-pub(super) const MAX_REFRESH_TOKEN_TTL: Duration = Duration::from_secs(90 * 24 * 60 * 60);
+pub(super) const MAX_REFRESH_TOKEN_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone, Copy)]
 pub(super) enum EmailTokenPurpose {

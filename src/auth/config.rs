@@ -21,8 +21,27 @@ pub struct AuthConfig {
     /// Rekomendasi: `true`. Pastikan user yang sudah ada punya `email_verified = true` sebelum
     /// mengaktifkannya.
     pub require_verified_email: bool,
-    /// Masa berlaku token verifikasi email. Rekomendasi: 24 jam. Maks. 7 hari.
+    /// Masa berlaku token verifikasi email. Default 10 menit, maks. 1 jam. Bila terlewat, minta yang
+    /// baru lewat `request_email_verification`.
     pub email_verification_ttl: Duration,
+}
+
+impl AuthConfig {
+    /// Nilai bawaan: email wajib terverifikasi, token verifikasi 10 menit, 4 operasi password
+    /// bersamaan, tanpa SSO dan MFA. Ubah lewat field-nya:
+    /// `AuthConfig { mfa: Some(..), ..AuthConfig::new(jwt, limits) }`.
+    pub fn new(jwt: JwtConfig, rate_limits: RateLimits) -> Self {
+        Self {
+            jwt,
+            oidc: None,
+            password: PasswordPolicy::default(),
+            mfa: None,
+            rate_limits,
+            max_concurrent_password_ops: 4,
+            require_verified_email: true,
+            email_verification_ttl: Duration::from_secs(10 * 60),
+        }
+    }
 }
 
 /// Syarat password baru. Daftar password umum bawaan selalu dicek.
@@ -81,15 +100,15 @@ pub struct JwtConfig {
     /// Public key pasangannya (PEM), digunakan untuk verify JWT.
     pub public_key_pem: String,
     /// Key lama yang tokennya masih diterima. Rotasi terjadwal: pasang key baru di atas, pindahkan
-    /// public key lama ke sini, hapus setelah token terpanjang kedaluwarsa (access token atau
-    /// `email_verification_ttl`). Key BOCOR jangan ditaruh di sini: hapus langsung.
+    /// public key lama ke sini, hapus setelah token terpanjang kedaluwarsa (paling lama 1 jam). Key BOCOR jangan ditaruh di sini: hapus langsung.
     pub previous_keys: Vec<VerificationKey>,
-    /// Masa berlaku access token. Rekomendasi: 15 menit.
+    /// Masa berlaku access token. Default 15 menit, maks. 1 jam.
     pub access_token_ttl: Duration,
-    /// Masa berlaku refresh token. Rekomendasi: 7 hari.
+    /// Masa berlaku satu refresh token, dan tidak pernah melewati umur sesinya. Default 24 jam,
+    /// maks. 7 hari.
     pub refresh_token_ttl: Duration,
     /// Umur ABSOLUT satu sesi sejak login; tidak ikut bergeser saat refresh token dirotasi.
-    /// Setelah ini user harus login ulang. Rekomendasi: 30 hari. Maks. 365 hari.
+    /// Setelah ini user harus login ulang. Default 24 jam, maks. 30 hari.
     pub session_max_lifetime: Duration,
     /// Identifier aplikasi — ditanam di klaim `aud` JWT dan divalidasi saat verify.
     /// Contoh: "app-a", "garuda", "swan". Token dari app lain akan ditolak.
@@ -97,6 +116,29 @@ pub struct JwtConfig {
     pub audience: String,
     /// Identifier penerbit token, ditanam di klaim `iss` dan divalidasi saat verify.
     pub issuer: String,
+}
+
+impl JwtConfig {
+    /// Nilai bawaan: access token 15 menit, refresh token 24 jam, sesi 24 jam, tanpa key lama.
+    pub fn new(
+        algorithm: JwtAlgorithm,
+        private_key_pem: impl Into<String>,
+        public_key_pem: impl Into<String>,
+        audience: impl Into<String>,
+        issuer: impl Into<String>,
+    ) -> Self {
+        Self {
+            algorithm,
+            private_key_pem: private_key_pem.into(),
+            public_key_pem: public_key_pem.into(),
+            previous_keys: Vec::new(),
+            access_token_ttl: Duration::from_secs(15 * 60),
+            refresh_token_ttl: Duration::from_secs(24 * 60 * 60),
+            session_max_lifetime: Duration::from_secs(24 * 60 * 60),
+            audience: audience.into(),
+            issuer: issuer.into(),
+        }
+    }
 }
 
 pub struct OidcConfig {

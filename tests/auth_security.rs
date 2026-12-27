@@ -162,7 +162,7 @@ impl UserRepository for Users {
         self.identities.lock().unwrap().push((iss.into(), sub.into(), uid));
         Ok(())
     }
-    async fn link_identity(&self, uid: i64, iss: &str, sub: &str) -> Result<(), ArgusErr> {
+    async fn link_identity(&self, uid: i64, _email: &str, iss: &str, sub: &str) -> Result<(), ArgusErr> {
         let mut ids = self.identities.lock().unwrap();
         if ids.iter().any(|(i, s, u)| (i == iss && s == sub) || (i == iss && *u == uid)) {
             return Err(ArgusErr::BADREQUEST);
@@ -253,7 +253,7 @@ fn config(oidc: Option<OidcConfig>) -> AuthConfig {
         },
         max_concurrent_password_ops: 4,
         require_verified_email: false,
-        email_verification_ttl: Duration::from_secs(86400),
+        email_verification_ttl: Duration::from_secs(600),
     }
 }
 

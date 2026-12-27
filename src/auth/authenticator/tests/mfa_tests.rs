@@ -26,12 +26,15 @@ impl MfaStore for Factors {
         Ok(rows)
     }
     async fn insert(&self, record: MfaRecord) -> Result<(), ArgusErr> {
-        let mut rows = self.rows.lock().unwrap();
-        rows.extend(self.before_insert.lock().unwrap().take());
-        if rows.iter().any(|r| r.id == record.id) {
-            return Err(ArgusErr::operation_ori("UNIQUE"));
+        {
+            let mut rows = self.rows.lock().unwrap();
+            rows.extend(self.before_insert.lock().unwrap().take());
+            if rows.iter().any(|r| r.id == record.id) {
+                return Err(ArgusErr::operation_ori("UNIQUE"));
+            }
+            rows.push(record);
         }
-        rows.push(record);
+        tokio::task::yield_now().await;
         Ok(())
     }
     async fn replace_data(&self, id: &str, expected: &str, new: &str) -> Result<bool, ArgusErr> {
@@ -41,10 +44,14 @@ impl MfaStore for Factors {
         Ok(true)
     }
     async fn remove(&self, user_id: i64, id: &str) -> Result<bool, ArgusErr> {
-        let mut rows = self.rows.lock().unwrap();
-        let before = rows.len();
-        rows.retain(|r| r.user_id != user_id || r.id != id);
-        Ok(rows.len() != before)
+        let removed = {
+            let mut rows = self.rows.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|r| r.user_id != user_id || r.id != id);
+            rows.len() != before
+        };
+        tokio::task::yield_now().await;
+        Ok(removed)
     }
     async fn remove_all(&self, user_id: i64) -> Result<(), ArgusErr> {
         self.rows.lock().unwrap().retain(|r| r.user_id != user_id);
@@ -706,4 +713,66 @@ async fn session_revoked_during_enrollment_leaves_no_factor() {
     a.tokens.revoke_on_check.lock().unwrap().replace((sid, 1));
     assert_eq!(code(a.finish_totp_enrollment(&t.access_token, &e.token, &totp_code(&e.secret), "x").await), 401);
     assert!(store.rows.lock().unwrap().is_empty());
+}
+
+/// Jalankan `scenario` dengan klien yang terputus di setiap titik tunggu, sampai yang terakhir selesai.
+async fn at_every_disconnect<F: Future<Output = bool> + Send + 'static>(scenario: fn(usize) -> F) {
+    let mut cut = Vec::new();
+    for batch in 0..5 {
+        let runs: Vec<_> = (1..=8).map(|i| tokio::spawn(scenario(batch * 8 + i))).collect();
+        for r in runs {
+            cut.push(r.await.unwrap());
+        }
+        if cut.contains(&false) {
+            assert!(cut.iter().filter(|c| **c).count() > 2, "tidak ada yang terputus");
+            return;
+        }
+    }
+    panic!("operasinya tidak pernah selesai");
+}
+
+/// Beri kesempatan pekerjaan latar selesai.
+async fn settle() {
+    tokio::time::sleep(StdDuration::from_millis(50)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnecting_never_leaves_mfa_half_enrolled() {
+    at_every_disconnect(|polls| async move {
+        let (a, _, t) = setup().await;
+        let thief = a.signin(MAIL, PW).await.unwrap();
+        let e = a.begin_totp_enrollment(&t.access_token, PW, None).await.unwrap();
+        let now = totp_code(&e.secret);
+        let cut = disconnect_after(polls, a.finish_totp_enrollment(&t.access_token, &e.token, &now, "HP")).await;
+        settle().await;
+        let s = a.mfa_status(1).await.unwrap();
+        if !s.factors.is_empty() {
+            assert_eq!(s.recovery_codes_left, 10, "polls={polls}");
+            assert_eq!(code(a.refresh(&thief.refresh_token).await), 401, "polls={polls}: sesi lama masih hidup");
+        }
+        cut
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_factor_ends_other_sessions_even_if_the_client_disconnects() {
+    at_every_disconnect(|polls| async move {
+        let (a, store, mut t) = setup().await;
+        let (secret, codes) = enroll_totp(&a, &store, &mut t).await;
+        let c = challenge(&a).await;
+        let thief = a.complete_mfa(&recovery(&c.token, &codes[0])).await.unwrap();
+        let id = a.mfa_status(1).await.unwrap().factors[0].id.clone();
+        let c = a.mfa_challenge(&t.access_token).await.unwrap().unwrap();
+        let proof = totp(&c.token, &totp_code(&secret));
+        let cut = disconnect_after(polls, a.remove_mfa_factor(&t.access_token, PW, Some(&proof), &id)).await;
+        settle().await;
+        let s = a.mfa_status(1).await.unwrap();
+        if s.factors.is_empty() {
+            assert_eq!(s.recovery_codes_left, 0, "polls={polls}");
+            assert_eq!(code(a.refresh(&thief.refresh_token).await), 401, "polls={polls}: sesi pencuri masih hidup");
+        }
+        cut
+    })
+    .await;
 }

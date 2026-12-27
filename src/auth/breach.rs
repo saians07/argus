@@ -1,8 +1,9 @@
 use std::time::Duration;
 
-use openidconnect::reqwest;
+use openidconnect::{reqwest, url::Url};
 use sha1::{Digest, Sha1};
 
+use super::oidc::require_https_or_loopback;
 use crate::errors::error::ArgusErr;
 
 /// Pengecekan password terhadap data kebocoran. Dipanggil tiap kali password baru ditetapkan.
@@ -26,8 +27,11 @@ impl HibpChecker {
         Self::with_base_url("https://api.pwnedpasswords.com")
     }
 
-    /// Untuk mirror internal yang kompatibel dengan `/range/{prefix}`.
+    /// Untuk mirror internal yang kompatibel dengan `/range/{prefix}`. Wajib HTTPS, kecuali
+    /// loopback: di jaringan, jawaban palsu bisa menyatakan password bocor sebagai aman.
     pub fn with_base_url(base_url: &str) -> Result<Self, ArgusErr> {
+        let url = Url::parse(base_url).map_err(|_| ArgusErr::operation_ori("Invalid HIBP base URL"))?;
+        require_https_or_loopback(&url, "HIBP base URL")?;
         let http = reqwest::ClientBuilder::new()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
@@ -44,15 +48,33 @@ impl HibpChecker {
         self
     }
 
-    async fn range(&self, prefix: &str) -> Result<String, reqwest::Error> {
-        self.http
+    /// `None` bila layanannya gagal atau jawabannya bukan daftar hash. Redirect, halaman login
+    /// proxy, dan jawaban kosong tidak boleh terbaca sebagai "tidak bocor".
+    async fn count(&self, prefix: &str, suffix: &str) -> Option<u64> {
+        let response = self
+            .http
             .get(format!("{}/range/{prefix}", self.base_url))
             .header("Add-Padding", "true") // samarkan jumlah hasil dari pengamat jaringan
             .send()
-            .await?
-            .error_for_status()?
-            .text()
             .await
+            .ok()?;
+        if response.status() != reqwest::StatusCode::OK {
+            return None;
+        }
+        let body = response.text().await.ok()?;
+        let (mut rows, mut found) = (0, 0);
+        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let (hash, count) = line.split_once(':')?;
+            if hash.len() != suffix.len() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let count: u64 = count.trim().parse().ok()?;
+            rows += 1;
+            if hash.eq_ignore_ascii_case(suffix) {
+                found = count;
+            }
+        }
+        (rows > 0).then_some(found)
     }
 }
 
@@ -61,16 +83,14 @@ impl BreachedPasswordChecker for HibpChecker {
     async fn is_breached(&self, password: &str) -> Result<bool, ArgusErr> {
         let hash: String = Sha1::digest(password.as_bytes()).iter().map(|b| format!("{b:02X}")).collect();
         let (prefix, suffix) = hash.split_at(5);
-        match self.range(prefix).await {
+        match self.count(prefix, suffix).await {
             // Baris padding berjumlah 0 dan bukan kebocoran sungguhan.
-            Ok(body) => Ok(body.lines().filter_map(|l| l.trim().split_once(':')).any(|(s, n)| {
-                s.eq_ignore_ascii_case(suffix) && n.trim() != "0"
-            })),
-            Err(_) if self.fail_open => {
+            Some(count) => Ok(count > 0),
+            None if self.fail_open => {
                 tracing::warn!(target: "argus::security", event = "breach_check_skipped", "breached-password service unavailable");
                 Ok(false)
             }
-            Err(_) => {
+            None => {
                 tracing::error!(target: "argus::security", event = "breach_check_failed", "breached-password service unavailable");
                 Err(ArgusErr::UNAVAILABLE)
             }
@@ -107,7 +127,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_hash_prefix_leaves_the_server() {
-        let (url, req) = serve("200 OK", format!("0000:3\r\n{SUFFIX}:42\r\n")).await;
+        let (url, req) = serve("200 OK", format!("{}:3\r\n{SUFFIX}:42\r\n", "A".repeat(35))).await;
         assert!(HibpChecker::with_base_url(&url).unwrap().is_breached("password").await.unwrap());
         let req = req.await.unwrap();
         assert!(req.starts_with("GET /range/5BAA6 "), "{req}");
@@ -116,7 +136,7 @@ mod tests {
 
     #[tokio::test]
     async fn padding_rows_and_misses_are_not_breaches() {
-        for body in [format!("{SUFFIX}:0\r\n"), "ABC:9\r\n".into()] {
+        for body in [format!("{SUFFIX}:0\r\n"), format!("{}:9\r\n", "A".repeat(35))] {
             let (url, _) = serve("200 OK", body).await;
             assert!(!HibpChecker::with_base_url(&url).unwrap().is_breached("password").await.unwrap());
         }
@@ -130,5 +150,34 @@ mod tests {
         let (url, _) = serve("500 Oops", String::new()).await;
         let open = HibpChecker::with_base_url(&url).unwrap().with_fail_open(true);
         assert!(!open.is_breached("password").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn anything_but_a_valid_range_is_an_error() {
+        let captive = "<!DOCTYPE html>\n<a href=\"http://login\">Login</a>\n".to_string();
+        let ok = format!("{}:3\r\n", "A".repeat(35));
+        for (status, body) in [
+            ("302 Found", String::new()),
+            ("204 No Content", String::new()),
+            ("203 Non-Authoritative Information", ok.clone()),
+            ("200 OK", String::new()),
+            ("200 OK", captive),
+            ("200 OK", format!("{ok}potong")),
+            ("200 OK", format!("{ok}{SUFFIX}:banyak\r\n")),
+        ] {
+            let ctx = format!("{status} {body:?}");
+            let (url, _) = serve(status, body).await;
+            let r = HibpChecker::with_base_url(&url).unwrap().is_breached("password").await;
+            assert_eq!(r.err().map(|e| e.error_code()), Some(503), "{ctx}");
+        }
+    }
+
+    #[test]
+    fn mirror_must_use_https_unless_loopback() {
+        assert!(HibpChecker::with_base_url("http://hibp.corp.id").is_err());
+        assert!(HibpChecker::with_base_url("bukan url").is_err());
+        for ok in ["https://hibp.corp.id/", "http://127.0.0.1:8080", "http://localhost:8080"] {
+            assert!(HibpChecker::with_base_url(ok).is_ok(), "{ok}");
+        }
     }
 }

@@ -1,22 +1,23 @@
 # Security Fix & Risk Register — Argus Auth
 
-Dec 26, 2026 · @Suberlin Sinaga
+Dec 27, 2026 · @Suberlin Sinaga
 
 ## 0. Document Control
 
 | Atribut | Nilai |
 | --- | --- |
 | Dokumen | Security Fix & Risk Register — modul `auth` Argus dan adapter-nya di Iris |
-| Versi | 0.8 |
-| Status | Keputusan R1–R13 disetujui 26 Desember 2026 |
+| Versi | 0.9 |
+| Status | Keputusan R1–R13 disetujui 26 Desember 2026. R14 dan R15 menunggu persetujuan |
 | Owner | Suberlin Sinaga |
 | Referensi | TDD Argus v0.1, `README.md` bagian `auth` |
-| Kode acuan | v0.7: Argus `97732a5` dan Iris `b593252`. Perbaikan v0.8 ada di commit sesudahnya, di kedua repo |
+| Kode acuan | v0.8: Argus `960cc05` dan Iris `d4f0f78`. Perbaikan v0.9 ada di commit sesudahnya, di kedua repo |
 
 **Riwayat revisi**
 
 | Versi | Tanggal | Perubahan | Oleh |
 | --- | --- | --- | --- |
+| 0.9 | 27 Desember 2026 | A10, B16, B17, B18, C15, C16, C17, C18, R14, dan R15 ditambahkan. Tes kontrak storage dan fitur `auth` opsional di Iris dicatat. Masa berlaku token dan sesi diperpendek | Claude, untuk Suberlin Sinaga |
 | 0.8 | 26 Desember 2026 | A8, A9, B13, B14, B15, C13, dan C14 ditambahkan. B12, D7, dan R3 diperbarui | Claude, untuk Suberlin Sinaga |
 | 0.7 | 26 Desember 2026 | B12 dan C12 ditambahkan. C3, C10, dan R4 diperbarui | Claude, untuk Suberlin Sinaga |
 | 0.6 | 26 Desember 2026 | C10, C11, E11, dan E12 ditambahkan. Rujukan langkah README memakai nama. Cara memeriksa klaim Iris ditambahkan | Claude, untuk Suberlin Sinaga |
@@ -30,7 +31,7 @@ Dec 26, 2026 · @Suberlin Sinaga
 
 ## 1. Ringkasan
 
-Modul `auth` direview beberapa putaran pada 25–26 Desember 2026. Semua celah berlevel Critical dan High yang dilaporkan sudah ditutup dan dijaga oleh tes.
+Modul `auth` direview beberapa putaran pada 25–27 Desember 2026. Semua celah berlevel Critical dan High yang dilaporkan sudah ditutup dan dijaga oleh tes.
 
 **Yang paling serius dan sudah ditutup:**
 - Akun bisa diambil alih lewat penautan email SSO.
@@ -40,7 +41,7 @@ Modul `auth` direview beberapa putaran pada 25–26 Desember 2026. Semua celah b
 
 **Risiko terbuka terbesar:** MFA sudah tersedia (TOTP dan passkey), tetapi opsional. Untuk user yang tidak mengaktifkannya, password yang bocor masih cukup untuk masuk ke akun. Konfirmasi password saat withdraw juga tidak menahannya, karena password yang diminta sama.
 
-**Keputusan:** seluruh risiko di Bagian 4 sudah diputuskan oleh Suberlin Sinaga pada 26 Desember 2026.
+**Keputusan:** R1–R13 di Bagian 4 sudah diputuskan oleh Suberlin Sinaga pada 26 Desember 2026. R14 dan R15 masih usulan.
 
 Sebagian perlindungan hanya bekerja kalau aplikasi pemakai menjalankan bagiannya. Daftarnya ada di Bagian 5.
 
@@ -75,6 +76,7 @@ Tingkat keparahan mengikuti laporan review. Tanda "—" berarti laporannya tidak
 | A7 | Issuer dan redirect HTTP diterima, sehingga metadata IdP bisa dipalsukan di jaringan. | Medium | Wajib HTTPS, kecuali loopback. Request ke IdP dibatasi 10 detik. |
 | A8 | Ganti email selesai cukup dengan mengeklik tautannya, dan identitas SSO lama tetap tertaut. Penyerang bisa mengirim tautan dari akunnya ke korban, lalu masuk lewat Google lamanya ke akun yang kemudian dipakai korban. | High | Konfirmasi butuh access token dari sesi yang memintanya. Semua identitas SSO dilepas di transaksi yang sama. |
 | A9 | Huruf Unicode yang mirip, seperti U+212A (tanda kelvin), menyatu dengan `k`. Token untuk `mike@` bisa terkirim ke alamat lain yang dikuasai penyerang. | Low | Email harus ASCII. `normalize_email` tersedia untuk aplikasi, dan README mengirim ke hasilnya. |
+| A10 | Login SSO yang berpacu dengan ganti email tetap mendapat sesi lewat identitas yang sudah dilepas. Pada akun yang belum tertaut, identitas pemegang email lama bahkan bisa tertaut permanen. | Low | Email ikut dibandingkan setelah sesi disimpan dan di challenge MFA. `link_identity` bersyarat pada email, dan identitas dibaca bersama usernya dalam satu query. |
 
 ### 3.2 Sesi dan token
 
@@ -85,7 +87,7 @@ Tingkat keparahan mengikuti laporan review. Tanda "—" berarti laporannya tidak
 | B3 | Sesi selamat dari logout dan pencabutan yang berjalan bersamaan dengan refresh. Di Postgres 166–198 dari 200 sesi selamat, tergantung skenario. | High | Pencabutan sesi ditandai permanen, dan token dari sesi yang dicabut ditolak saat dikonsumsi maupun setelah disimpan. |
 | B4 | Login yang berpacu dengan penonaktifan akun menghasilkan sesi yang hidup lagi setelah akun diaktifkan kembali. Tanpa kunci baris, 137 dari 200 sesi selamat. | — | Iris mengunci baris user saat menyimpan sesi, dan Argus membaca ulang user setelahnya. |
 | B5 | Refresh token disimpan sebagai teks asli. | Medium | Hanya hash SHA-256 yang disimpan. |
-| B6 | Sesi bisa diperpanjang selamanya. | Medium | `session_max_lifetime` membatasi umur sesi dan tidak bergeser saat refresh. |
+| B6 | Sesi bisa diperpanjang selamanya. | Medium | `session_max_lifetime` membatasi umur sesi dan tidak bergeser saat refresh. Default 24 jam, maksimal 30 hari. |
 | B7 | Penonaktifan lalu pengaktifan ulang akun menghidupkan sesi lama. | Low | Penonaktifan dan penghapusan akun mencabut semua sesi di transaksi yang sama. |
 | B8 | Token kedaluwarsa tidak pernah dibersihkan. | Low | `purge_expired()` di Iris, yang harus dijadwalkan aplikasi. |
 | B9 | Access token tetap diterima untuk perintah berisiko tinggi setelah sesi dicabut. | — | `verify_token_strict` mengecek sesi dan user langsung ke database. `confirm_action` juga meminta password, ditambah MFA bila aktif (R2). |
@@ -95,6 +97,9 @@ Tingkat keparahan mengikuti laporan review. Tanda "—" berarti laporannya tidak
 | B13 | Password atau email diganti dulu, lalu sesi dicabut di langkah terpisah. Jika database gagal atau klien putus di antaranya, sesi pencuri tetap hidup dan token reset sudah hangus. Penautan SSO punya masalah yang sama. | Medium | Pencabutan sesi berada di transaksi yang sama dengan perubahannya, dan menjadi kontrak `UserRepository`. |
 | B14 | Pendaftaran MFA yang dimulai sebelum pemilik mendaftarkan faktor pertamanya bisa selesai sesudahnya tanpa bukti MFA. Kode pemulihan pemilik juga bisa tertimpa. | Low | Pendaftaran tanpa bukti MFA hanya sah selama belum ada faktor. Sesi dan faktor lain dicek lagi setelah penyimpanan. |
 | B15 | Ganti email yang berpacu dengan reset password tetap tersimpan. | Low | `change_email` juga bersyarat pada hash password. |
+| B16 | Refresh token berlaku lintas aplikasi. Dengan database bersama, sesi dari aplikasi tanpa MFA bisa ditukar di aplikasi yang mewajibkannya. | High | Audience ikut di-hash bersama token, sehingga aplikasi lain tidak mengenalinya. Skema database tetap (R14). |
+| B17 | Menghapus faktor MFA tidak mencabut sesi, sehingga pencuri yang masuk dengan faktor itu tetap bisa refresh. | Low | `remove_mfa_factor` mencabut semua sesi dan mengembalikan sesi baru untuk perangkat ini. |
+| B18 | Klien yang terputus saat mendaftarkan faktor pertama meninggalkan MFA aktif tanpa kode pemulihan, dan sesi lama tetap hidup. | Low | Rangkaian penyimpanannya berjalan di task terpisah sampai selesai. Sisanya di R15. |
 
 ### 3.3 Password dan beban server
 
@@ -114,6 +119,10 @@ Tingkat keparahan mengikuti laporan review. Tanda "—" berarti laporannya tidak
 | C12 | Setiap login dengan email acak meninggalkan satu baris hitungan berumur setahun, sehingga tabel rate limit bisa membengkak. | Low | Login biasa hanya meninggalkan baris berumur sehari. Baris berumur setahun dibuat setelah lebih dari 10 percobaan sehari pada satu akun. |
 | C13 | Batas email dilewati dengan `korban+1@`, `korban+2@`, dan seterusnya, karena setiap akun baru selalu dikirimi token. | Low | Batas dihitung per kotak masuk tanpa `+tag` (dan tanpa titik untuk Gmail), termasuk untuk akun baru. |
 | C14 | IPv6 dalam kurung siku tanpa port, seperti `[2001:db8::1]`, tidak dikenali sebagai IP, sehingga batas per /64 terlewati. | Low | Kurung siku dilepas sebelum IP dibaca. |
+| C15 | Ban IP dihindari dengan memutus koneksi tepat di request ke-300, karena syaratnya sama persis dengan angka itu. | Low | Syaratnya mencapai atau melewati batas. Ban dijatuhkan lebih dulu secara atomik, dan pencatatan pelanggarannya tidak bisa diputus klien. |
+| C16 | `x1<korban@corp.id>` diterima sebagai email. Pustaka email mengirimnya ke `korban@corp.id`, sehingga batas per kotak masuk terlewati. | Low | Daftar karakter yang diizinkan. Tanda kurung, kutip, koma, `%`, `!`, dan titik di ujung atau ganda ditolak. |
+| C17 | `HibpChecker` menganggap password aman saat layanannya membalas redirect, HTML, atau isi kosong. | Low | Hanya status 200 dengan daftar hash yang valid diterima; selain itu 503. Alamat mirror wajib HTTPS, kecuali loopback. |
+| C18 | Contoh `client_ip` di README tidak mengenali proxy pada listener `[::]`. Semua user dihitung sebagai IP proxy, sehingga satu penyerang membuat semuanya ter-ban. | Medium | Alamat disamakan dengan `to_canonical()` sebelum dibandingkan. |
 
 ### 3.4 Kebocoran informasi
 
@@ -131,7 +140,7 @@ Tingkat keparahan mengikuti laporan review. Tanda "—" berarti laporannya tidak
 
 | ID | Masalah | Tingkat | Perbaikan |
 | --- | --- | --- | --- |
-| E1 | Audience kosong, TTL 10 tahun, RSA 1024 bit, dan pasangan key yang salah diterima. | — | Semuanya ditolak saat startup. Access token maksimal 1 jam. |
+| E1 | Audience kosong, TTL 10 tahun, RSA 1024 bit, dan pasangan key yang salah diterima. | — | Semuanya ditolak saat startup. Batas masa berlaku: access token 1 jam, refresh token 7 hari (default 24 jam), sesi 30 hari (default 24 jam), dan token verifikasi email 1 jam (default 10 menit). |
 | E2 | Token satu jenis berpotensi diterima sebagai jenis lain. | Low | Audience dan `typ` berbeda per jenis token. Audience aplikasi tidak boleh memuat `#`. |
 | E3 | Satu key RSA statis: mengganti key mematikan semua token. | Low | `kid` otomatis dan `previous_keys` untuk masa transisi. Mendukung ES256, EdDSA, PS256, dan RS256. |
 | E4 | `cargo audit` Argus melaporkan 11 advisory, dan `jsonwebtoken` terdampak CVE-2026-25537 serta GHSA-698m-q5wh-jf73. | Medium | Dependency diperbarui, dengan `jsonwebtoken` di 12.0. Sisanya ada di R9. |
@@ -163,6 +172,8 @@ Tingkat keparahan mengikuti laporan review. Tanda "—" berarti laporannya tidak
 | R11 | Refresh ganda secara paralel membuat user logout | Rendah | Diterima |
 | R12 | Belum ada pepper dan `zeroize` | Rendah | Diterima, dikerjakan bila diperlukan |
 | R13 | Akun yang dihapus bisa didaftarkan lagi | Rendah | Diterima |
+| R14 | Aplikasi di database yang sama berbagi akun dan MFA | Sedang | Usulan: diterima, dengan konfigurasi MFA yang sama |
+| R15 | Proses yang mati di tengah pendaftaran MFA | Rendah | Usulan: diterima |
 
 ### R1. MFA tersedia, tetapi tidak diwajibkan
 
@@ -199,7 +210,7 @@ Tingkat keparahan mengikuti laporan review. Tanda "—" berarti laporannya tidak
   - Argus hanya menghubungi Google saat login, jadi mematikan akun di Google saja tidak cukup. Tanpa offboarding, sesinya hidup sampai `session_max_lifetime` habis.
   - API key, webhook, dan keanggotaan tim tidak dikenal Argus.
   - Ganti email melepas identitas SSO (A8). Orang yang mengganti emailnya sebelum di-offboard bisa mendapat akun baru lewat `auto_provision`, selama akun Google-nya masih aktif.
-- **Mitigasi:** matikan akun Google-nya lebih dulu, lalu masukkan `offboard_user` ke prosedur HR, dan hapus data aplikasi di endpoint yang sama. Untuk aplikasi internal, pakai `session_max_lifetime` 1 hari.
+- **Mitigasi:** matikan akun Google-nya lebih dulu, lalu masukkan `offboard_user` ke prosedur HR, dan hapus data aplikasi di endpoint yang sama. Untuk aplikasi internal, pertahankan `session_max_lifetime` di default 24 jam.
 
 ### R4. Penyerang bisa mengunci login password seseorang
 
@@ -285,6 +296,22 @@ Tingkat keparahan mengikuti laporan review. Tanda "—" berarti laporannya tidak
 - **Implikasi:** menghapus akun tidak memblokir orangnya. Akun barunya punya id baru dan tidak mewarisi data lama.
 - **Mitigasi:** pakai `offboard_user` atau `is_active = false` untuk memblokir seseorang, bukan menghapus akunnya.
 
+### R14. Aplikasi di database yang sama berbagi akun dan MFA
+
+- **Alasan:** satu orang memakai satu akun di beberapa aplikasi internal. Yang dibagi adalah user, password, identitas SSO, dan faktor MFA. Sesi tidak dibagi (B16).
+- **Implikasi:**
+  - Keamanan akun mengikuti aplikasi yang paling longgar. Di aplikasi dengan `mfa: None`, password dan email user ber-MFA bisa diganti hanya dengan password. Login di aplikasi lain tetap meminta MFA.
+  - `MFA_KEY` dan domain passkey harus sama. Dengan `MFA_KEY` berbeda, TOTP dari aplikasi lain tidak terbaca.
+  - Mencabut semua sesi atau meng-offboard user berlaku untuk semua aplikasi. Ini memang diinginkan.
+  - Mengganti `audience` mengakhiri semua sesi aplikasi itu.
+- **Mitigasi:** isi `mfa` di semua aplikasi, dengan `MFA_KEY` dan domain yang sama (README, Langkah 1: Konfigurasi). Aplikasi yang perlu terpisah penuh memakai database sendiri.
+
+### R15. Proses yang mati di tengah pendaftaran MFA
+
+- **Alasan:** faktor, kode pemulihan, dan sesi berada di storage yang boleh terpisah, jadi tidak bisa ditulis dalam satu transaksi. Klien yang terputus sudah ditangani (B18), tetapi server yang mati atau database yang gagal di sela-selanya tidak.
+- **Implikasi:** MFA bisa aktif tanpa kode pemulihan, dan sesi lama tetap hidup sampai habis masanya. Faktornya sendiri tetap bekerja.
+- **Mitigasi:** tampilkan peringatan bila `mfa_status` melaporkan `recovery_codes_left` 0, lalu arahkan ke `regenerate_recovery_codes`. Matikan server secara bertahap (graceful shutdown).
+
 ---
 
 ## 5. Kewajiban Aplikasi Pemakai
@@ -305,27 +332,29 @@ Kewajiban yang menutup risiko di Bagian 4. Nomornya adalah nomor **Langkah** di 
 | R8 | Langkah 1 (Konfigurasi) | Key di secret manager, berbeda per aplikasi |
 | R10 | Langkah 4 (Login, refresh, dan MFA) | Refresh token di cookie `HttpOnly` |
 | R11 | Langkah 4 (Login, refresh, dan MFA) | Satu refresh dalam satu waktu |
+| R14 | Langkah 1 (Konfigurasi) | `mfa`, `MFA_KEY`, dan domain passkey sama di aplikasi dengan database bersama |
 
 ---
 
 ## 6. Verifikasi
 
-| Pemeriksaan | Hasil per 26 Desember 2026 |
+| Pemeriksaan | Hasil per 27 Desember 2026 |
 | --- | --- |
-| Tes Argus | 124 lolos, termasuk SSO terhadap IdP palsu lokal dan passkey dengan authenticator lunak |
-| Tes Iris | 43 lolos, dengan skenario auth di Postgres 16 dan SQLite |
+| Tes Argus | 136 lolos, termasuk SSO terhadap IdP palsu lokal dan passkey dengan authenticator lunak |
+| Tes Iris | 44 lolos dengan fitur `auth`, di Postgres 16 dan SQLite. 24 lolos tanpa fitur itu |
+| Kontrak storage (`argus::auth::testing`) | Lolos di Iris pada kedua database. Storage tiruan dengan 38 pelanggaran berbeda semuanya tertangkap |
 | Refresh berpacu dengan logout, pencabutan, dan reuse | 0 dari 100 sesi selamat di setiap skenario, kedua database |
 | Login berpacu dengan penonaktifan | 0 dari 200 sesi selamat, kedua database |
 | Kode TOTP dan kode pemulihan dipakai 8 kali paralel | Tepat satu diterima, kedua database |
-| Pencabutan 48 pengaman (MFA, sesi, email, SSO, offboarding, rate limit, `kid`, dan hash) satu per satu | Tes gagal di ke-48 percobaan |
-| Tutorial README | Dikompilasi, lalu dijalankan dan diuji lewat HTTP dengan SQLite. Alur SSO hanya dikompilasi |
+| Pencabutan 64 pengaman (MFA, sesi, email, SSO, offboarding, rate limit, `kid`, hash, dan query Iris) satu per satu | Tes gagal di ke-64 percobaan |
+| Tutorial README | Dikompilasi ulang untuk v0.9. `client_ip` diuji lewat HTTP di listener `[::]`. Alur lain diuji lewat HTTP di v0.5 dan v0.8. Alur SSO hanya dikompilasi |
 | `HibpChecker` | Diuji ke API aslinya |
 | Perpindahan ke `jiff` | 2.671 ekspresi cron menghasilkan jadwal yang sama dengan pustaka lama. Waktu tersimpan dan terurut benar di kedua database |
 | `cargo audit` Argus dan Iris | Hanya advisory di R9 |
 
 Untuk perbaikan utama, pengamannya juga dicabut sementara di kode untuk memastikan tesnya gagal.
 
-**Klaim tentang Iris tidak bisa diperiksa dari repo Argus.** Tesnya ada di repo Iris, di `src/hardening_tests.rs` dan `src/auth_race_tests.rs`. Jalankan `cargo test` di sana dengan `DATABASE_URL` mengarah ke Postgres kosong; tes SQLite tidak butuh pengaturan. Iris belum punya CI, jadi hasilnya baru dari komputer pengembang.
+**Klaim tentang Iris tidak bisa diperiksa dari repo Argus.** Tesnya ada di repo Iris, di `src/contract_tests.rs`, `src/hardening_tests.rs`, dan `src/auth_race_tests.rs`. Jalankan `cargo test --features auth` di sana dengan `DATABASE_URL` mengarah ke Postgres kosong; tes SQLite tidak butuh pengaturan. Iris belum punya CI, jadi hasilnya baru dari komputer pengembang.
 
 **Belum diverifikasi:** workflow CI di GitHub, login dengan Google asli, passkey di browser dan perangkat asli, kode JavaScript di README, dan pemakaian di aplikasi nyata.
 
@@ -333,7 +362,7 @@ Untuk perbaikan utama, pengamannya juga dicabut sementara di kode untuk memastik
 
 ## 7. Langkah Berikutnya
 
-1. Commit dan push perbaikan v0.8 di Argus, lalu di Iris, dan pastikan CI Argus hijau. Tambahkan workflow CI untuk Iris.
+1. Commit dan push perbaikan v0.9 di Argus, lalu di Iris, dan pastikan CI Argus hijau. Tambahkan workflow CI untuk Iris.
 2. Buat ulang database Iris yang sudah ada, karena file migrasi lama ditulis ulang.
 3. Tetapkan domain passkey (`rp_id`) sebelum user pertama mendaftar. Domain ini tidak bisa diganti tanpa mematikan semua passkey.
 4. Jalankan tutorial di README pada aplikasi pertama yang memakai `auth`, dan coba passkey di perangkat asli.

@@ -204,7 +204,7 @@ impl OidcClient {
 }
 
 /// Metadata/JWKS lewat HTTP polos bisa di-MITM (ID token palsu); HTTP hanya untuk loopback.
-fn require_https_or_loopback(url: &openidconnect::url::Url, what: &str) -> Result<(), ArgusErr> {
+pub(super) fn require_https_or_loopback(url: &openidconnect::url::Url, what: &str) -> Result<(), ArgusErr> {
     use openidconnect::url::Host;
     let loopback = match url.host() {
         Some(Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),

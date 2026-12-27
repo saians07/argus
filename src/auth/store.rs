@@ -21,7 +21,7 @@ use crate::errors::error::ArgusErr;
 /// Implementasikan menggunakan Iris atau storage lain sesuai kebutuhan, lalu uji dengan
 /// `argus::auth::testing::token_store` (fitur `testing`).
 #[async_trait::async_trait]
-pub trait TokenStore: Send + Sync {
+pub trait TokenStore: Send + Sync + 'static {
     /// Simpan token. Membuat family (dengan `family_expires_at`) bila belum ada; bila sudah ada,
     /// `family_expires_at` milik family tidak berubah.
     async fn store(

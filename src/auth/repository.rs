@@ -36,7 +36,7 @@ use crate::errors::error::ArgusErr;
 /// gagal atau request dibatalkan di antaranya, kredensial sudah berganti sedangkan sesi pencuri
 /// tetap hidup, dan tokennya sudah hangus sehingga tidak bisa diulang.
 #[async_trait::async_trait]
-pub trait UserRepository: Send + Sync {
+pub trait UserRepository: Send + Sync + 'static {
     async fn find_by_id(&self, id: i64) -> Result<Option<AuthUser>, ArgusErr>;
     async fn find_by_email(&self, email: &str) -> Result<Option<AuthUser>, ArgusErr>;
     /// Registrasi email/password. `password_hash` berformat Argon2id.
@@ -58,6 +58,9 @@ pub trait UserRepository: Send + Sync {
     /// Cari user berdasarkan identitas SSO `(issuer, subject)`. Keduanya dicocokkan persis, termasuk
     /// huruf besar/kecil: `sub` yang hanya beda huruf adalah orang lain. Hati-hati dengan collation
     /// case-insensitive (bawaan MySQL dan SQL Server); hal yang sama berlaku untuk hash dan token.
+    ///
+    /// Identitas dan user WAJIB dibaca dalam SATU statement (JOIN). Bila terpisah, ganti email yang
+    /// commit di antaranya menghasilkan user beremail baru lewat identitas yang sudah dilepas.
     async fn find_by_identity(
         &self,
         issuer: &str,
@@ -76,7 +79,8 @@ pub trait UserRepository: Send + Sync {
 
     /// Tautkan identitas SSO ke user yang sudah ada. Implementasi wajib menjaga
     /// `UNIQUE(issuer, subject)` dan `UNIQUE(user_id, issuer)`, serta mengembalikan error
-    /// jika user sudah punya identitas dari issuer tsb.
+    /// jika user sudah punya identitas dari issuer tsb, atau email-nya bukan lagi `expected_email`
+    /// (dicek di transaksi yang sama: identitas ini hanya membuktikan email tersebut).
     ///
     /// Dalam transaksi yang SAMA wajib mengosongkan `password_hash`: akun menjadi SSO-only.
     /// Tanpa ini, orang yang lebih dulu mendaftar dengan email korban (lalu korban mengeklik
@@ -85,6 +89,7 @@ pub trait UserRepository: Send + Sync {
     async fn link_identity(
         &self,
         user_id: i64,
+        expected_email: &str,
         issuer: &str,
         subject: &str,
     ) -> Result<(), ArgusErr>;

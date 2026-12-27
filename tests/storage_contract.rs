@@ -22,6 +22,7 @@ enum Bug {
     SubjectCaseInsensitive,
     CreateWithIdentityLeavesUser,
     LinkKeepsPassword,
+    LinkIgnoresEmail,
     LinkWipesOnFailure,
     LinkKeepsSessions,
     ClaimTakesVerified,
@@ -159,8 +160,11 @@ impl UserRepository for Memory {
         }
         Ok(u)
     }
-    async fn link_identity(&self, id: i64, iss: &str, sub: &str) -> Result<(), ArgusErr> {
+    async fn link_identity(&self, id: i64, email: &str, iss: &str, sub: &str) -> Result<(), ArgusErr> {
         let mut db = self.db.lock().unwrap();
+        if !self.is(LinkIgnoresEmail) && !db.active(id).is_some_and(|u| u.email == email) {
+            return Err(ArgusErr::FORBIDDEN);
+        }
         if self.is(LinkWipesOnFailure) {
             db.active(id).unwrap().password_hash.clear();
         }
@@ -411,6 +415,7 @@ async fn every_violation_is_caught() {
         (SubjectCaseInsensitive, "subject harus dicocokkan persis"),
         (CreateWithIdentityLeavesUser, "create_with_identity yang gagal"),
         (LinkKeepsPassword, "link_identity harus mengosongkan password_hash"),
+        (LinkIgnoresEmail, "link_identity: expected_email yang tidak cocok"),
         (LinkWipesOnFailure, "link_identity yang gagal"),
         (LinkKeepsSessions, "link_identity harus mencabut"),
         (ClaimTakesVerified, "yang sudah terverifikasi harus error (takeover)"),

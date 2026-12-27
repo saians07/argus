@@ -194,13 +194,14 @@ impl UserRepository for MyUserRepo {
     // Registrasi password: email_verified HARUS false.
     // Dengan soft delete: UNIQUE hanya untuk baris yang belum dihapus, sejalan dengan find_by_email.
     async fn create(&self, email: &str, fullname: &str, password_hash: &str) -> Result<AuthUser, ArgusErr> { todo!() }
-    // SSO: identitas disimpan sebagai (issuer, subject), bukan email.
+    // SSO: identitas disimpan sebagai (issuer, subject), bukan email. Baca identitas dan user dalam SATU query (JOIN).
     async fn find_by_identity(&self, issuer: &str, subject: &str) -> Result<Option<AuthUser>, ArgusErr> { todo!() }
     // User baru + identitas dalam SATU transaksi; email_verified = true, password_hash kosong.
     async fn create_with_identity(&self, email: &str, fullname: &str, issuer: &str, subject: &str) -> Result<AuthUser, ArgusErr> { todo!() }
     // Wajib UNIQUE(issuer, subject) dan UNIQUE(user_id, issuer).
-    // Dalam transaksi yang SAMA, kosongkan password_hash (anti pre-hijacking). Argus lalu mencabut semua sesi.
-    async fn link_identity(&self, user_id: i64, issuer: &str, subject: &str) -> Result<(), ArgusErr> { todo!() }
+    // Error bila email akun bukan lagi expected_email.
+    // Dalam transaksi yang SAMA, kosongkan password_hash (anti pre-hijacking) dan cabut semua sesi.
+    async fn link_identity(&self, user_id: i64, expected_email: &str, issuer: &str, subject: &str) -> Result<(), ArgusErr> { todo!() }
     // Ambil alih akun yang emailnya BELUM terverifikasi, dalam satu transaksi dan hanya jika masih
     // belum terverifikasi: kosongkan password_hash, set email_verified, tautkan identitas.
     async fn claim_unverified_with_identity(&self, user_id: i64, issuer: &str, subject: &str) -> Result<(), ArgusErr> { todo!() }
@@ -243,6 +244,30 @@ impl TokenStore for MyTokenStore {
 }
 ```
 
+**Uji storage Anda** dengan fitur `testing`. Aturan di atas tidak bisa dipaksakan compiler, jadi setiap storage wajib lolos tes ini terhadap database yang sama jenisnya dengan produksi:
+
+```toml
+[dev-dependencies]
+argus = { path = "path/to/argus", features = ["testing"] }
+```
+
+```rust
+use argus::auth::testing;
+
+#[tokio::test]
+async fn kontrak_argus() {
+    // database sekali pakai: tes ini menulis data dan tidak menghapusnya
+    let (users, tokens, mfa) = (Arc::new(my_users()), Arc::new(my_tokens()), Arc::new(my_mfa()));
+    testing::user_repository(users.clone(), tokens.clone()).await;
+    testing::token_store(users.clone(), tokens).await;
+    testing::mfa_store(users.clone(), mfa.clone()).await;
+    testing::offboard_removes_mfa(users, mfa).await; // lewati bila MFA di database lain
+    testing::rate_limiter(Arc::new(my_limiter())).await;
+}
+```
+
+Pelanggaran menjadi panic yang menyebut aturannya. Tes ini tidak bisa membuktikan bahwa perubahan dan pencabutan sesi berada di satu transaksi; periksa itu lewat review.
+
 **Initialize and use:**
 
 ```rust
@@ -256,9 +281,9 @@ let config = AuthConfig {
         private_key_pem: std::fs::read_to_string("private.pem")?, // PKCS#8
         public_key_pem: std::fs::read_to_string("public.pem")?,
         previous_keys: vec![], // public key lama selama rotasi
-        access_token_ttl: Duration::from_secs(900),     // maks. 1 jam
-        refresh_token_ttl: Duration::from_secs(604800), // maks. 90 hari, per token
-        session_max_lifetime: Duration::from_secs(2_592_000), // umur ABSOLUT sesi (30 hari), maks. 365 hari
+        access_token_ttl: Duration::from_secs(900),    // default 15 menit, maks. 1 jam
+        refresh_token_ttl: Duration::from_secs(86400), // default 24 jam, maks. 7 hari, per token
+        session_max_lifetime: Duration::from_secs(86400), // umur ABSOLUT sesi: default 24 jam, maks. 30 hari
         audience: "my-app".into(), // token dari app lain ditolak; tidak boleh memuat '#'
         issuer: "argus".into(),
     },
@@ -269,8 +294,9 @@ let config = AuthConfig {
     rate_limits: RateLimits::new(Arc::new(iris.rate_limiter())), // atau RateLimits::in_memory() untuk satu instance
     max_concurrent_password_ops: 4, // batas hash/verify Argon2 paralel (1..=64)
     require_verified_email: true,   // login/refresh butuh email terverifikasi (login 401, refresh 403 bila belum)
-    email_verification_ttl: Duration::from_secs(86400), // maks. 7 hari
+    email_verification_ttl: Duration::from_secs(600), // default 10 menit, maks. 1 jam
 };
+// Singkatnya, dengan nilai default: AuthConfig::new(JwtConfig::new(alg, private, public, aud, iss), limits)
 
 let auth = ArgusAuth::new(config, my_user_repo, my_token_store).await?;
 
@@ -358,7 +384,7 @@ Kebijakan akun SSO:
 - **Belum ada:** login passkey tanpa password, access token yang terikat ke klien (DPoP/mTLS), pepper, `zeroize` untuk secret di memori. OWASP ASVS L2 dan NIST AAL2 menuntut MFA, jadi hanya bisa dikejar untuk user yang MFA-nya diwajibkan oleh aplikasi.
 - Jangan commit key; `*.pem`, `*.key`, dan `.env*` sudah ada di `.gitignore`.
 
-If you are using [Iris](https://github.com/saians07/iris) as your database layer, it ships with `IrisUserRepository`, `IrisTokenStore`, `IrisMfaStore`, and `IrisRateLimiter` that implement these traits out of the box.
+If you are using [Iris](https://github.com/saians07/iris) as your database layer, it ships with `IrisUserRepository`, `IrisTokenStore`, `IrisMfaStore`, and `IrisRateLimiter` that implement these traits out of the box. Enable them with `iris = { path = "path/to/iris", features = ["auth"] }`.
 
 ---
 
@@ -370,7 +396,7 @@ Argus tidak menangani HTTP dan tidak mengirim email. Perlindungan di bawah ini *
 |---|---|---|
 | 1 | `require_verified_email = true`, `HibpChecker` aktif, `access_token_ttl` 5–15 menit | [1](#langkah-1-konfigurasi) |
 | 2 | `IrisRateLimiter`, bukan hitungan di memori | [1](#langkah-1-konfigurasi) |
-| 3 | `audience`, key JWT, dan key MFA berbeda untuk setiap aplikasi, disimpan di secret manager | [1](#langkah-1-konfigurasi) |
+| 3 | `audience` dan key JWT berbeda untuk setiap aplikasi, disimpan di secret manager. Untuk `MFA_KEY`, lihat catatan database bersama | [1](#langkah-1-konfigurasi) |
 | 4 | TLS ke database tetap `verify-full` | [1](#langkah-1-konfigurasi) |
 | 5 | IP klien diambil dari proxy tepercaya, lalu `throttle_client` di setiap endpoint tanpa login (kecuali refresh dan logout) | [2](#langkah-2-ip-klien-dan-error) |
 | 6 | Respons HTTP identik untuk register dan lupa password, email dikirim di background | [3](#langkah-3-registrasi-dan-reset-password) |
@@ -428,19 +454,15 @@ fn secret(name: &str) -> Result<String, ArgusErr> {
 }
 
 async fn build_auth(iris: &Iris) -> Result<Auth, ArgusErr> {
+    let jwt = JwtConfig::new(
+        JwtAlgorithm::ES256,
+        secret("JWT_PRIVATE_KEY")?,
+        secret("JWT_PUBLIC_KEY")?,
+        "nama-aplikasi", // audience, unik per aplikasi
+        "nama-perusahaan",
+    );
+    let limits = RateLimits::new(Arc::new(iris.rate_limiter()));
     let config = AuthConfig {
-        jwt: JwtConfig {
-            algorithm: JwtAlgorithm::ES256,
-            private_key_pem: secret("JWT_PRIVATE_KEY")?,
-            public_key_pem: secret("JWT_PUBLIC_KEY")?,
-            previous_keys: vec![],
-            access_token_ttl: Duration::from_secs(10 * 60),
-            refresh_token_ttl: Duration::from_secs(7 * 86400),
-            // Aplikasi internal dengan SSO: 1 hari, supaya user yang dimatikan di Google cepat keluar.
-            session_max_lifetime: Duration::from_secs(86400),
-            audience: "nama-aplikasi".into(), // unik per aplikasi
-            issuer: "nama-perusahaan".into(),
-        },
         oidc: None, // lihat langkah 7
         mfa: Some(
             MfaConfig::new(Arc::new(iris.mfa_store()), "Nama Aplikasi", &secret("MFA_KEY")?)?
@@ -448,14 +470,30 @@ async fn build_auth(iris: &Iris) -> Result<Auth, ArgusErr> {
                 .with_passkeys("corp.id", &["https://app.corp.id"])?,
         ),
         password: PasswordPolicy::default().with_breach_checker(HibpChecker::new()?),
-        rate_limits: RateLimits::new(Arc::new(iris.rate_limiter())),
-        max_concurrent_password_ops: 4,
-        require_verified_email: true,
-        email_verification_ttl: Duration::from_secs(86400),
+        ..AuthConfig::new(jwt, limits)
     };
     ArgusAuth::new(config, iris.user_repository(), iris.token_store()).await
 }
 ```
+
+Nilai yang tidak ditulis memakai default. `ArgusAuth::new` menolak nilai di atas maksimum:
+
+| Masa berlaku | Default | Maksimum |
+|---|---|---|
+| `access_token_ttl` | 15 menit | 1 jam |
+| `refresh_token_ttl` | 24 jam | 7 hari |
+| `session_max_lifetime` | 24 jam | 30 hari |
+| `email_verification_ttl` | 10 menit | 1 jam |
+
+Sesi berakhir 24 jam setelah login walau user terus aktif, lalu ia harus login lagi. Refresh token tidak pernah melewati umur sesi, jadi untuk sesi yang lebih panjang naikkan `session_max_lifetime` juga.
+
+Fitur yang dipakai: `argus` dengan `auth` dan `scheduler`, `iris` dengan `auth`.
+
+**Beberapa aplikasi di satu database** berbagi user, password, dan faktor MFA, tetapi tidak berbagi sesi: refresh token hanya berlaku di aplikasi dengan `audience` yang menerbitkannya. Karena itu:
+
+- `audience` dan key JWT tetap berbeda per aplikasi. Mengganti `audience` mengakhiri semua sesi aplikasi itu.
+- `MFA_KEY` dan domain passkey harus **sama** di semua aplikasi itu. Dengan `MFA_KEY` berbeda, TOTP dari aplikasi lain tidak bisa dibaca. Aplikasi dengan database sendiri tetap memakai `MFA_KEY` sendiri.
+- Isi `mfa` di semua aplikasi. Aplikasi dengan `mfa: None` mengizinkan user ber-MFA mengganti password dan email hanya dengan password.
 
 Untuk database, biarkan `database_ssl_mode` kosong: Iris memakai `verify-full` untuk host jaringan. Jika CA-nya privat, isi `database_ssl_root_cert`.
 
@@ -472,9 +510,12 @@ fn client_ip(app: &App, peer: SocketAddr, headers: &HeaderMap) -> String {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.rsplit(',').next())
         .and_then(|v| v.trim().parse::<IpAddr>().ok());
+    // Listener di `[::]` melihat 10.0.0.1 sebagai ::ffff:10.0.0.1. Tanpa to_canonical proxy tidak
+    // dikenali, semua user dihitung sebagai IP proxy, dan satu penyerang membuat semuanya ter-ban.
+    let peer = peer.ip().to_canonical();
     match (app.proxy, forwarded) {
-        (Some(proxy), Some(ip)) if peer.ip() == proxy => ip.to_string(),
-        _ => peer.ip().to_string(),
+        (Some(proxy), Some(ip)) if peer == proxy.to_canonical() => ip.to_string(),
+        _ => peer.to_string(),
     }
 }
 
@@ -534,7 +575,7 @@ async fn register(
     match app.auth.register(&b.email, &b.password, &b.name).await? {
         Registration::Created { email, verification_token }
         | Registration::AwaitingVerification { email, verification_token } => {
-            send_in_background(email, "Verifikasi email", format!("https://app.corp.id/verify#{verification_token}"));
+            send_in_background(email, "Verifikasi email", format!("Berlaku 10 menit. Bila terlewat, daftar lagi: https://app.corp.id/verify#{verification_token}"));
         }
         Registration::AlreadyRegistered { email } => {
             send_in_background(email, "Anda sudah punya akun", "Seseorang mencoba mendaftar dengan email ini.".into());
@@ -753,7 +794,7 @@ const got = await navigator.credentials.get({
 // kirim { token: challenge.token, method: "passkey", credential: got.toJSON() }
 ```
 
-Tersedia juga `mfa_status`, `remove_mfa_factor`, dan `regenerate_recovery_codes`. Untuk mewajibkan MFA bagi peran tertentu, tolak aksesnya selama `mfa_status(user_id).factors` kosong, seperti untuk admin di langkah 8.
+Tersedia juga `mfa_status`, `remove_mfa_factor`, dan `regenerate_recovery_codes`. `remove_mfa_factor` mencabut semua sesi dan mengembalikan `TokenPair` baru untuk perangkat ini: kirim lewat `session_response`, seperti `change_password`. Untuk mewajibkan MFA bagi peran tertentu, tolak aksesnya selama `mfa_status(user_id).factors` kosong, seperti untuk admin di langkah 8.
 
 ### Langkah 6: Perintah sensitif
 
