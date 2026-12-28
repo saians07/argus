@@ -1415,7 +1415,6 @@ impl<U: UserRepository, S: TokenStore> ArgusAuth<U, S> {
         if !records.iter().any(|r| Some(sha256_hex(&r.id)) == t.pwf) {
             return Err(ArgusErr::UNAUTHENTICATED);
         }
-        self.start_hold(user.id).await?;
         self.reset_mfa(user.id).await?;
         security_event("mfa_enrollment_cancelled", Some(user.id));
         Ok(user.id)
