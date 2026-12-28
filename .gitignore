@@ -1,1 +1,8 @@
 target
+
+# Secrets — never commit real keys
+*.pem
+*.key
+.env
+.env.*
+!.env.sample
