@@ -1,12 +1,15 @@
 #[doc(hidden)]
 pub use tracing;
 
+#[doc(hidden)]
 pub mod errors;
 
 #[cfg(feature = "log")]
+#[doc(hidden)]
 pub mod logs;
 
 #[cfg(feature = "scheduler")]
+#[doc(hidden)]
 pub mod schedulers;
 
 #[cfg(feature = "auth")]
